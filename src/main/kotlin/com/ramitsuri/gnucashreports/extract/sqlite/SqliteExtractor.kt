@@ -8,18 +8,16 @@ import com.ramitsuri.gnucashreports.model.Transaction
 import com.ramitsuri.gnucashreports.model.TransactionSplit
 import com.ramitsuri.gnucashreports.model.report.MonthYear
 import java.io.File
+import java.sql.Connection
 import java.sql.DriverManager
-import java.sql.Statement
+import kotlinx.datetime.number
 
 class SqliteExtractor : Extractor {
     override fun extract(since: MonthYear, gnuCashFile: File): GnuCashData {
         DriverManager
             .getConnection("jdbc:sqlite:${gnuCashFile.absolutePath}")
             .use { connection ->
-                val statement = connection.createStatement()
-                statement.queryTimeout = 30 // seconds
-
-                val accounts = statement.getAccounts()
+                val accounts = connection.getAccounts()
                 val rootAccount = accounts.first { it.type == AccountType.ROOT }
 
                 val accountIdNameMap = accounts
@@ -44,7 +42,7 @@ class SqliteExtractor : Extractor {
                             fullName = accountIdFullNameMap[it.id] ?: it.name,
                         )
                     },
-                    transactions = statement.getTransactions(
+                    transactions = connection.getTransactions(
                         since = since,
                         accountIdFullNameMap = accountIdFullNameMap,
                     ),
@@ -52,48 +50,65 @@ class SqliteExtractor : Extractor {
             }
     }
 
-    private fun Statement.getAccounts(): List<Account> {
-        val accounts = executeQuery("SELECT * FROM accounts")
-            .use { accountsResultSet ->
+    private fun Connection.getAccounts(): List<Account> {
+        return createStatement().use { statement ->
+            statement.queryTimeout = 30
+            statement.executeQuery("SELECT * FROM accounts").use { accountsResultSet ->
                 Account
                     .getResultSetMatcher()
                     .getRows(accountsResultSet)
                     .map { Account.fromRow(it) }
             }
-        return accounts
+        }
     }
 
-    private fun Statement.getTransactions(
+    private fun Connection.getTransactions(
         since: MonthYear,
         accountIdFullNameMap: Map<String, String>,
     ): List<Transaction> {
-        val transactions = executeQuery(
-            "SELECT * FROM transactions WHERE post_date > ${since.string()}",
-        ).use { transactionResultSet ->
-            Transaction
-                .getResultSetMatcher()
-                .getRows(transactionResultSet)
-                .map { row ->
-                    Transaction.fromRow(row)
+        val sinceParamStandard = "${since.string()}-01 00:00:00"
+        val monthStr = since.month.number.toString().padStart(2, '0')
+        val sinceParamLegacy = "${since.year}${monthStr}01000000"
+
+        val query = "SELECT * FROM transactions WHERE post_date >= ? OR " +
+            "REPLACE(REPLACE(REPLACE(post_date, '-', ''), ' ', ''), ':', '') >= ?"
+        val transactions = prepareStatement(query).use { statement ->
+            statement.queryTimeout = 30
+            statement.setString(1, sinceParamStandard)
+            statement.setString(2, sinceParamLegacy)
+            statement.executeQuery().use { transactionResultSet ->
+                Transaction
+                    .getResultSetMatcher()
+                    .getRows(transactionResultSet)
+                    .map { row ->
+                        Transaction.fromRow(row)
+                    }
+            }
+        }
+
+        if (transactions.isEmpty()) {
+            return emptyList()
+        }
+
+        val txIds = transactions.map { it.id }
+        val txSplitsByTxId = txIds.chunked(900).flatMap { chunk ->
+            val placeholders = chunk.joinToString(",") { "?" }
+            val splitsQuery = "SELECT * FROM splits WHERE tx_guid IN ($placeholders)"
+            prepareStatement(splitsQuery).use { statement ->
+                statement.queryTimeout = 30
+                chunk.forEachIndexed { index, txId ->
+                    statement.setString(index + 1, txId)
                 }
-        }
-
-        val txIds = transactions.joinToString(
-            separator = "','",
-            prefix = "('",
-            postfix = "')",
-        ) { it.id }
-
-        val txSplitsByTxId = executeQuery(
-            "SELECT * FROM splits WHERE tx_guid IN $txIds",
-        ).use { txSplitsResultSet ->
-            TransactionSplit
-                .getResultSetMatcher()
-                .getRows(txSplitsResultSet)
-                .map { TransactionSplit.fromRow(it) }
-                .groupBy { it.first }
-                .mapValues { (_, value) -> value.map { it.second } }
-        }
+                statement.executeQuery().use { txSplitsResultSet ->
+                    TransactionSplit
+                        .getResultSetMatcher()
+                        .getRows(txSplitsResultSet)
+                        .map { TransactionSplit.fromRow(it) }
+                        .toList()
+                }
+            }
+        }.groupBy { it.first }
+            .mapValues { (_, value) -> value.map { it.second } }
 
         return transactions.map { txWithoutSplits ->
             val splits = (txSplitsByTxId[txWithoutSplits.id] ?: listOf())

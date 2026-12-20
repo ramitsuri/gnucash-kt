@@ -18,12 +18,14 @@ repositories {
 }
 
 dependencies {
+    implementation(libs.kotlinx.coroutines.core)
     implementation(libs.kotlin.datetime)
     implementation(libs.kotlin.immutable.collections)
     implementation(libs.sqlite.jdbc)
     implementation(libs.serialization)
 
     testImplementation(kotlin("test"))
+    testImplementation(libs.kotlinx.coroutines.test)
 }
 
 tasks.test {

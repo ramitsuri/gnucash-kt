@@ -3,6 +3,7 @@
 appVersion = "1.4"
 
 kotlin = "2.1.10"
+kotlin-coroutines = "1.10.1"
 kotlin-datetime = "0.6.2"
 kotlin-immutable-collections = "0.3.8"
 ktlint = "12.1.0"
@@ -11,6 +12,8 @@ shadowJar = "8.3.6"
 sqlite-jdbc = "3.49.1.0"
 
 [libraries]
+kotlinx-coroutines-core = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-core", version.ref = "kotlin-coroutines" }
+kotlinx-coroutines-test = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-test", version.ref = "kotlin-coroutines" }
 kotlin-datetime = { group = "org.jetbrains.kotlinx", name = "kotlinx-datetime", version.ref = "kotlin-datetime" }
 kotlin-immutable-collections = { group = "org.jetbrains.kotlinx", name = "kotlinx-collections-immutable", version.ref = "kotlin-immutable-collections" }
 serialization = { group = "org.jetbrains.kotlinx", name = "kotlinx-serialization-json", version.ref = "serialization" }

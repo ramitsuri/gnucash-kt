@@ -2,7 +2,6 @@ package com.ramitsuri.gnucashreports.writer.file
 
 import com.ramitsuri.gnucashreports.model.Info
 import com.ramitsuri.gnucashreports.writer.InfoWriter
-import java.nio.file.Files
 import java.nio.file.Paths
 import kotlinx.serialization.json.Json
 
@@ -12,9 +11,8 @@ class FileInfoWriter(
 ) : InfoWriter {
     override fun write(info: Info) {
         val dir = Paths.get(basePath)
-        Files.createDirectories(dir)
         val infoJson = json.encodeToString(Info.serializer(), info)
         val fileName = "info.json"
-        Files.writeString(dir.resolve(fileName), infoJson)
+        writeAtomic(dir, fileName, infoJson)
     }
 }

@@ -3,7 +3,6 @@ package com.ramitsuri.gnucashreports.writer.file
 import com.ramitsuri.gnucashreports.model.report.Report
 import com.ramitsuri.gnucashreports.model.report.ReportsByYear
 import com.ramitsuri.gnucashreports.writer.ReportWriter
-import java.nio.file.Files
 import java.nio.file.Paths
 import kotlinx.serialization.json.Json
 
@@ -16,10 +15,9 @@ class FileReportWriter(
         reports.let { (year, reportsForYear) ->
             reportsForYear.forEach { report ->
                 val dir = Paths.get(basePath, year.toString())
-                Files.createDirectories(dir)
                 val reportJson = json.encodeToString(Report.serializer(), report)
                 val fileName = report.name.replace(" ", "_").plus(".json")
-                Files.writeString(dir.resolve(fileName), reportJson)
+                writeAtomic(dir, fileName, reportJson)
             }
         }
     }

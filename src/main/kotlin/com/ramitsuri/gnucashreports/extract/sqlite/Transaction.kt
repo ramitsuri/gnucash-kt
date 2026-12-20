@@ -1,5 +1,6 @@
 package com.ramitsuri.gnucashreports.extract.sqlite
 
+import com.ramitsuri.gnucashreports.ledger.DateNormalization
 import com.ramitsuri.gnucashreports.model.Transaction
 import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.format.Padding
@@ -16,11 +17,13 @@ fun Transaction.Companion.getResultSetMatcher() = ResultSetMatcher(
 )
 
 fun Transaction.Companion.fromRow(row: Map<Field, String>): Transaction {
+    val rawDate = row.getOrError(Field.POST_DATE)
+    val normalizedDate = DateNormalization.normalizeToGnuCashDate(rawDate)
     return Transaction(
         id = row.getOrError(Field.GUID),
         splits = listOf(),
         date = LocalDateTime.parse(
-            row.getOrError(Field.POST_DATE),
+            normalizedDate,
             LocalDateTime.Format {
                 year()
                 char('-')

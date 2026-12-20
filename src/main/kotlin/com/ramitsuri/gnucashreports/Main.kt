@@ -26,18 +26,28 @@ import kotlinx.datetime.TimeZone
 import kotlinx.serialization.json.Json
 
 fun main() {
-    val json = getJson()
     val config = File("input/config.json")
         .readText()
         .let { Json.decodeFromString<Config>(it) }
+    generateReports(config)
+}
+
+fun generateReports(config: Config, sinceOverride: MonthYear? = null, fullRegen: Boolean = false) {
+    val json = getJson()
     val cumulativeDeterminer = CumulativeDeterminer(
         expensesRootAccount = config.expenseRootAccount,
         incomeRootAccount = config.incomeRootAccount,
         assetsRootAccount = config.assetsRootAccount,
         liabilitiesRootAccount = config.liabilitiesRootAccount,
     )
+    val since = when {
+        fullRegen -> MonthYear(year = 1970, month = Month.JANUARY)
+        sinceOverride != null -> sinceOverride
+        else -> getStartingMonthYear(recent = config.recentTransactionsOnly)
+    }
     run(
         config = config,
+        since = since,
         normalReportGenerator = NormalReportGenerator(
             reportWriter = FileReportWriter(
                 basePath = "output/reports",
@@ -86,6 +96,7 @@ private fun getJson() = Json {
 @Suppress("ReplaceGetOrSet")
 private fun run(
     config: Config,
+    since: MonthYear,
     transactionsWriter: TransactionsWriter,
     normalReportGenerator: NormalReportGenerator,
     netWorthReportGenerator: NetWorthReportGenerator,
@@ -94,7 +105,6 @@ private fun run(
     infoGenerator: InfoGenerator,
     cumulativeDeterminer: CumulativeDeterminer,
 ) {
-    val since = getStartingMonthYear(recent = config.recentTransactionsOnly)
     SqliteExtractor()
         .extract(since = since, gnuCashFile = File(config.file))
         .let { result ->
