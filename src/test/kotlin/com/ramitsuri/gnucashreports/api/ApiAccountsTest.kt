@@ -1,7 +1,5 @@
 @file:Suppress("ktlint:standard:max-line-length")
 
-@file:Suppress("ktlint:standard:max-line-length")
-
 package com.ramitsuri.gnucashreports.api
 
 import com.ramitsuri.gnucashreports.ledger.LedgerReader
@@ -435,6 +433,40 @@ class ApiAccountsTest {
                 val rs = stmt.executeQuery()
                 rs.next()
                 assertEquals(0, rs.getInt(1))
+            }
+        }
+        // Create a fresh account with NO pre-existing slot rows
+        val freshAcc = writer.createAccount(
+            CreateAccountRequest(
+                name = "FreshNoSlots",
+                accountType = "bank",
+                parentGuid = rootAccountGuid,
+            ),
+        )
+        assertEquals("BANK", freshAcc.accountType)
+        val freshResp = client.put("/api/accounts/${freshAcc.guid}") {
+            contentType(ContentType.Application.Json)
+            setBody(
+                json.encodeToString(
+                    UpdateAccountRequest.serializer(),
+                    UpdateAccountRequest(
+                        name = "FreshNoSlots",
+                        parentGuid = rootAccountGuid,
+                        hidden = true,
+                        placeholder = true,
+                    ),
+                ),
+            )
+        }
+        assertEquals(HttpStatusCode.OK, freshResp.status)
+        DriverManager.getConnection("jdbc:sqlite:${tempFile.absolutePath}").use { conn ->
+            conn.prepareStatement(
+                "SELECT count(*) FROM slots WHERE obj_guid = ? AND name IN ('hidden', 'placeholder') AND int64_val = 1",
+            ).use { stmt ->
+                stmt.setString(1, freshAcc.guid)
+                val rs = stmt.executeQuery()
+                rs.next()
+                assertEquals(2, rs.getInt(1))
             }
         }
     }

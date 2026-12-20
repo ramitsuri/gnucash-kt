@@ -352,6 +352,19 @@ class LedgerReaderTest {
         assertEquals(2, report2.unbalancedTransactions)
         assertEquals(1, report2.singleSplitTransactions)
         assertFalse(report2.isHealthy)
+
+        // Zero-split orphaned transaction should also be detected
+        executeSqlScript(
+            tempFile,
+            "INSERT INTO transactions " +
+                "(guid, currency_guid, num, post_date, enter_date, description) " +
+                "VALUES ('tx4', 'usd_guid', '', '2026-11-04 10:00:00', " +
+                "'2026-11-04 10:00:00', 'No Splits Tx');",
+        )
+        val report3 = reader.verifyLedgerIntegrity()
+        assertEquals(4, report3.totalTransactions)
+        assertEquals(2, report3.singleSplitTransactions)
+        assertFalse(report3.isHealthy)
     }
 
     @Test

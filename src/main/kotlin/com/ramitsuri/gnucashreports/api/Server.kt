@@ -1,11 +1,9 @@
 package com.ramitsuri.gnucashreports.api
 
 import com.ramitsuri.gnucashreports.ledger.BackupManager
-import com.ramitsuri.gnucashreports.ledger.DatabaseLockedException
 import com.ramitsuri.gnucashreports.ledger.DateNormalization
 import com.ramitsuri.gnucashreports.ledger.LedgerReader
 import com.ramitsuri.gnucashreports.ledger.LedgerWriter
-import com.ramitsuri.gnucashreports.ledger.LockState
 import com.ramitsuri.gnucashreports.ledger.NotFoundException
 import com.ramitsuri.gnucashreports.ledger.SplitDraft
 import com.ramitsuri.gnucashreports.ledger.TransactionDraft
@@ -112,14 +110,7 @@ fun Application.apiModule(
         }
 
         post("/api/lock/clear-stale") {
-            when (val lockState = reader.checkLock()) {
-                is LockState.Locked -> throw DatabaseLockedException(
-                    lockState.hostname,
-                    lockState.pid,
-                )
-                is LockState.Stale -> reader.clearStaleLock()
-                is LockState.Unlocked -> {}
-            }
+            writer.clearStaleLock(reader)
             call.respond(ClearStaleLockResponse(cleared = true))
         }
 
@@ -140,7 +131,7 @@ fun Application.apiModule(
             } else if (sinceOverride != null) {
                 reportRegenerator.markDirty(sinceOverride)
             }
-            reportRegenerator.runNow()
+            reportRegenerator.runNow(force = !fullRegen && sinceOverride == null)
 
             call.respond(
                 RegenerateReportsResponse(
@@ -214,8 +205,10 @@ fun Application.apiModule(
 
         get("/api/accounts/{guid}/transactions") {
             val guid = call.parameters["guid"] ?: throw NotFoundException("Account GUID required")
-            val limit = call.request.queryParameters["limit"]?.toIntOrNull() ?: 250
-            val offset = call.request.queryParameters["offset"]?.toIntOrNull() ?: 0
+            val limit = (call.request.queryParameters["limit"]?.toIntOrNull() ?: 250)
+                .coerceAtLeast(0)
+            val offset = (call.request.queryParameters["offset"]?.toIntOrNull() ?: 0)
+                .coerceAtLeast(0)
             val orderParam = call.request.queryParameters["order"] ?: "desc"
             val orderDescending = !orderParam.equals("asc", ignoreCase = true)
             val search = call.request.queryParameters["search"]?.ifBlank { null }
@@ -396,7 +389,13 @@ fun Application.apiModule(
 
         get("/api/transactions/duplicates") {
             val cardAccountGuid = call.request.queryParameters["cardAccountGuid"] ?: ""
-            val amountCents = call.request.queryParameters["amountCents"]?.toLongOrNull() ?: 0L
+            val amountParam = call.request.queryParameters["amountCents"]
+            val amountCents = if (amountParam == null) {
+                0L
+            } else {
+                amountParam.toLongOrNull()
+                    ?: throw IllegalArgumentException("Invalid amountCents '$amountParam'.")
+            }
             val dateInput = call.request.queryParameters["date"] ?: ""
 
             val count = if (cardAccountGuid.isBlank() || dateInput.isBlank()) {

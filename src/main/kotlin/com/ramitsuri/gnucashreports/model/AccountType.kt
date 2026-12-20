@@ -17,6 +17,7 @@ enum class AccountType {
                 "ASSET",
                 "BANK",
                 "CASH",
+                "RECEIVABLE",
                 -> ASSET
 
                 "INCOME" -> INCOME
@@ -25,6 +26,7 @@ enum class AccountType {
 
                 "CREDIT",
                 "LIABILITY",
+                "PAYABLE",
                 -> LIABILITY
 
                 "EQUITY" -> EQUITY

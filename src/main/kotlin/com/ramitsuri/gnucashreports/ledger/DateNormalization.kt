@@ -25,9 +25,13 @@ object DateNormalization {
         val trimmed = input.trim()
         if (trimmed.isEmpty()) return nowUtcGnuCashDate()
 
-        // Already "YYYY-MM-DD HH:MM:SS" or similar
-        if (trimmed.length == 19 && trimmed[10] == ' ') {
-            return trimmed
+        // Already "YYYY-MM-DD HH:MM:SS" or ISO-8601 "YYYY-MM-DDTHH:MM:SS"
+        if (trimmed.length == 19 && (trimmed[10] == ' ' || trimmed[10] == 'T')) {
+            return if (trimmed[10] == 'T') {
+                "${trimmed.substring(0, 10)} ${trimmed.substring(11)}"
+            } else {
+                trimmed
+            }
         }
 
         // Just "YYYY-MM-DD"
@@ -57,13 +61,29 @@ object DateNormalization {
         return trimmed
     }
 
+    private val normalizedDateRegex = Regex("^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}$")
+
     /**
      * Extracts MonthYear from any input date string.
      */
     fun parseMonthYear(input: String): MonthYear {
-        val normalized = normalizeToGnuCashDate(input)
+        val trimmed = input.trim()
+        require(trimmed.isNotEmpty()) { "Date cannot be empty." }
+        val normalized = normalizeToGnuCashDate(trimmed)
+        require(normalizedDateRegex.matches(normalized)) {
+            "Invalid date format '$input'. Expected YYYY-MM-DD, YYYY-MM-DD HH:MM:SS, " +
+                "YYYYMMDD, or YYYYMMDDHHMMSS."
+        }
         val year = normalized.substring(0, 4).toInt()
         val monthInt = normalized.substring(5, 7).toInt()
+        val dayInt = normalized.substring(8, 10).toInt()
+        require(monthInt in 1..12) { "Invalid month $monthInt in date '$input'." }
+        // Validate calendar date (e.g., reject 2026-02-30)
+        try {
+            java.time.LocalDate.of(year, monthInt, dayInt)
+        } catch (e: java.time.DateTimeException) {
+            throw IllegalArgumentException("Invalid calendar date '$input'.", e)
+        }
         return MonthYear(month = Month.of(monthInt), year = year)
     }
 

@@ -48,8 +48,11 @@ class LedgerReader(val dbPath: String) {
         val isSameHost = cleanLockHost == cleanCurrent ||
             cleanLockHost == "localhost" ||
             cleanCurrent == "localhost" ||
-            cleanCurrent.contains(cleanLockHost) ||
-            cleanLockHost.contains(cleanCurrent)
+            (
+                cleanLockHost.isNotEmpty() &&
+                    cleanCurrent.isNotEmpty() &&
+                    (cleanCurrent.contains(cleanLockHost) || cleanLockHost.contains(cleanCurrent))
+                )
 
         if (isSameHost && pid > 0) {
             val isAlive = ProcessHandle.of(pid).filter { it.isAlive }.isPresent
@@ -104,88 +107,7 @@ class LedgerReader(val dbPath: String) {
     }
 
     fun fetchAccounts(): List<LedgerAccount> = withConnection { conn ->
-        val hiddenGuids = HashSet<String>()
-        val placeholderGuids = HashSet<String>()
-
-        val hasSlots = conn.prepareStatement(
-            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'slots';",
-        ).use { stmt ->
-            stmt.executeQuery().use { rs ->
-                rs.next() && rs.getInt(1) > 0
-            }
-        }
-
-        if (hasSlots) {
-            val slotsSql = """
-                SELECT obj_guid, name, int64_val, string_val 
-                FROM slots 
-                WHERE name IN ('hidden', 'placeholder');
-            """.trimIndent()
-            conn.prepareStatement(slotsSql).use { stmt ->
-                stmt.executeQuery().use { rs ->
-                    while (rs.next()) {
-                        val objGuid = rs.getString("obj_guid") ?: continue
-                        val sName = rs.getString("name") ?: ""
-                        val intVal = rs.getLong("int64_val")
-                        val strVal = rs.getString("string_val")
-                        val isTrue = (intVal == 1L) || (strVal?.lowercase() == "true")
-                        if (isTrue) {
-                            if (sName == "hidden") {
-                                hiddenGuids.add(objGuid)
-                            } else if (sName == "placeholder") {
-                                placeholderGuids.add(objGuid)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        val accountsSql = """
-            SELECT guid, name, account_type, commodity_guid, 
-                   commodity_scu, non_std_scu, parent_guid, 
-                   code, description, hidden, placeholder
-            FROM accounts;
-        """.trimIndent()
-
-        val flatNodes = ArrayList<LedgerAccount>()
-        conn.prepareStatement(accountsSql).use { stmt ->
-            stmt.executeQuery().use { rs ->
-                while (rs.next()) {
-                    val guid = rs.getString("guid") ?: continue
-                    val name = rs.getString("name") ?: ""
-                    val accountType = rs.getString("account_type") ?: ""
-                    val commodityGuid = rs.getString("commodity_guid") ?: ""
-                    val scuVal = rs.getInt("commodity_scu")
-                    val commodityScu = if (scuVal > 0) scuVal else 100
-                    val parentGuid = rs.getString("parent_guid")
-                    val code = rs.getString("code") ?: ""
-                    val desc = rs.getString("description") ?: ""
-                    val hiddenCol = rs.getInt("hidden") != 0
-                    val placeholderCol = rs.getInt("placeholder") != 0
-
-                    val hidden = hiddenCol || hiddenGuids.contains(guid)
-                    val placeholder = placeholderCol || placeholderGuids.contains(guid)
-
-                    flatNodes.add(
-                        LedgerAccount(
-                            guid = guid,
-                            name = name,
-                            accountType = accountType,
-                            commodityGuid = commodityGuid,
-                            commodityScu = commodityScu,
-                            parentGuid = parentGuid,
-                            code = code,
-                            description = desc,
-                            placeholder = placeholder,
-                            hidden = hidden,
-                        ),
-                    )
-                }
-            }
-        }
-
-        AccountTreeBuilder.resolvePaths(flatNodes)
+        fetchAccountsInternal(conn)
     }
 
     fun getAccountBalance(accountGuid: String, recursive: Boolean = true): Long =
@@ -295,10 +217,14 @@ class LedgerReader(val dbPath: String) {
     ): List<AccountTransactionRecord> = withConnection { conn ->
         val accountsMap = accountsByGuid ?: fetchAccountsInternal(conn).associateBy { it.guid }
 
+        val normalizedPostDate =
+            "REPLACE(REPLACE(REPLACE(post_date, '-', ''), ' ', ''), ':', '')"
+        val normalizedEnterDate =
+            "REPLACE(REPLACE(REPLACE(enter_date, '-', ''), ' ', ''), ':', '')"
         val orderClause = if (orderDescending) {
-            "ORDER BY post_date DESC, enter_date DESC, tx_guid DESC"
+            "ORDER BY $normalizedPostDate DESC, $normalizedEnterDate DESC, tx_guid DESC"
         } else {
-            "ORDER BY post_date ASC, enter_date ASC, tx_guid ASC"
+            "ORDER BY $normalizedPostDate ASC, $normalizedEnterDate ASC, tx_guid ASC"
         }
 
         val trimmedSearch = searchQuery?.trim() ?: ""
@@ -340,7 +266,7 @@ class LedgerReader(val dbPath: String) {
                     net_amount,
                     reconcile_state,
                     SUM(net_amount) OVER (
-                        ORDER BY post_date ASC, enter_date ASC, tx_guid ASC
+                        ORDER BY $normalizedPostDate ASC, $normalizedEnterDate ASC, tx_guid ASC
                         ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
                     ) AS running_balance
                 FROM account_txs
@@ -602,7 +528,11 @@ class LedgerReader(val dbPath: String) {
 
         val singleSplitsSql = """
             SELECT COUNT(*) FROM (
-                SELECT tx_guid FROM splits GROUP BY tx_guid HAVING COUNT(guid) < 2
+                SELECT t.guid
+                FROM transactions t
+                LEFT JOIN splits s ON t.guid = s.tx_guid
+                GROUP BY t.guid
+                HAVING COUNT(s.guid) < 2
             );
         """.trimIndent()
         val singleSplits = conn.prepareStatement(singleSplitsSql).use { stmt ->

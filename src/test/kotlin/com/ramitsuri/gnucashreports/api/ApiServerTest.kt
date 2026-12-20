@@ -250,8 +250,11 @@ class ApiServerTest {
         val reader = LedgerReader(tempFile.absolutePath)
         val writer = LedgerWriter(tempFile.absolutePath)
         val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        var generatedCount = 0
         val reportRegenerator =
-            ReportRegenerator(config = config, scope = scope, onGenerate = { _, _, _ -> })
+            ReportRegenerator(config = config, scope = scope, onGenerate = { _, _, _ ->
+                generatedCount++
+            })
 
         application {
             apiModule(config, reader, writer, reportRegenerator)
@@ -261,6 +264,10 @@ class ApiServerTest {
         assertEquals(HttpStatusCode.OK, response.status)
         val regenResp = json.decodeFromString<RegenerateReportsResponse>(response.bodyAsText())
         assertEquals("completed", regenResp.status)
+        assertEquals(1, generatedCount)
+
+        val badSinceResp = client.post("/api/reports/regenerate?since=not-a-date")
+        assertEquals(HttpStatusCode.BadRequest, badSinceResp.status)
     }
 
     @Test

@@ -44,14 +44,23 @@ fun generateReports(config: Config, sinceOverride: MonthYear? = null, fullRegen:
         assetsRootAccount = config.assetsRootAccount,
         liabilitiesRootAccount = config.liabilitiesRootAccount,
     )
-    val since = when {
+    val outputSince = when {
         fullRegen -> MonthYear(year = 1970, month = Month.JANUARY)
         sinceOverride != null -> sinceOverride
         else -> getStartingMonthYear(recent = config.recentTransactionsOnly)
     }
+    // Extract full history for incremental server regeneration so cumulative totals
+    // and earlier months in the affected year are never truncated or reset to zero.
+    val extractSince = if (fullRegen || sinceOverride != null) {
+        MonthYear(year = 1970, month = Month.JANUARY)
+    } else {
+        outputSince
+    }
     run(
         config = config,
-        since = since,
+        extractSince = extractSince,
+        outputSince = outputSince,
+        clearEmptyOverrideMonth = sinceOverride != null && !fullRegen,
         normalReportGenerator = NormalReportGenerator(
             reportWriter = FileReportWriter(
                 basePath = "output/reports",
@@ -100,7 +109,9 @@ private fun getJson() = Json {
 @Suppress("ReplaceGetOrSet")
 private fun run(
     config: Config,
-    since: MonthYear,
+    extractSince: MonthYear,
+    outputSince: MonthYear,
+    clearEmptyOverrideMonth: Boolean,
     transactionsWriter: TransactionsWriter,
     normalReportGenerator: NormalReportGenerator,
     netWorthReportGenerator: NetWorthReportGenerator,
@@ -110,7 +121,7 @@ private fun run(
     cumulativeDeterminer: CumulativeDeterminer,
 ) {
     SqliteExtractor()
-        .extract(since = since, gnuCashFile = File(config.file))
+        .extract(since = extractSince, gnuCashFile = File(config.file))
         .let { result ->
             val leafAccounts = getLeafAccounts(result.accounts)
 
@@ -118,25 +129,25 @@ private fun run(
                 mutableMapOf<String, Map<MonthYear, BigDecimal>>()
             val leafAccountFullNameToWithoutCumulativeTotals =
                 mutableMapOf<String, Map<MonthYear, BigDecimal>>()
-            // Should only process new transactions. Reports and transactions that are older than
-            // [since], should not change. Which is the whole point of [since] config value
-            // Will read transactions since [since], process them, generate new transactions by
-            // month year + reports for the years that have changed and put them in the folder
-            // where they belong
+            val writtenTransactionMonths = mutableSetOf<MonthYear>()
+            // Process transactions from [extractSince] so cumulative balances stay accurate,
+            // while only rewriting outputs for years/months >= [outputSince].
             result.transactions
                 .groupBy { it.date.year }
+                .toSortedMap()
                 .forEach { (year, transactionsForYear) ->
                     transactionsForYear
                         .groupBy { it.date.month }
+                        .toSortedMap()
                         .forEach { (month, transactionsForMonth) ->
                             // Transaction splits for leaf accounts
                             val splitsForMonth = transactionsForMonth.flatMap { it.splits }
+                            val monthYear = MonthYear(month, year)
                             leafAccounts.map { leafAccount ->
                                 val accountTotalForMonth = splitsForMonth
                                     .filter { it.accountId == leafAccount.id }
                                     .sumOf { it.amount }
 
-                                val monthYear = MonthYear(month, year)
                                 // Put cumulative total
                                 val accountTotalsCumulative =
                                     (
@@ -145,8 +156,10 @@ private fun run(
                                         )
                                         .toMutableMap()
                                 val cumulativeTotalForMonth =
-                                    accountTotalsCumulative.getPreviousTotal(monthYear, since)
-                                        .plus(accountTotalForMonth)
+                                    accountTotalsCumulative.getPreviousTotal(
+                                        monthYear,
+                                        extractSince,
+                                    ).plus(accountTotalForMonth)
                                 accountTotalsCumulative[monthYear] = cumulativeTotalForMonth
                                 leafAccountFullNameToWithCumulativeTotals[leafAccount.fullName] =
                                     accountTotalsCumulative
@@ -163,57 +176,95 @@ private fun run(
                                     accountTotals
                             }
 
-                            TransactionsByMonthYear(
-                                monthYear = MonthYear(month, year),
-                                transactions = transactionsForMonth,
-                            ).let {
-                                transactionsWriter.write(it)
-                            }
-                        }
-                    config.reports
-                        .map { reportConfig ->
-                            when (reportConfig) {
-                                is Config.Report.Normal -> {
-                                    val isCumulative = reportConfig.withCumulativeBalance
-                                        ?: cumulativeDeterminer
-                                            .isAccountTypeCumulative(reportConfig.accountType)
-                                    normalReportGenerator.generate(
-                                        accounts = result.accounts,
-                                        leafAccountFullNameToTotalsMap = if (isCumulative) {
-                                            leafAccountFullNameToWithCumulativeTotals
-                                        } else {
-                                            leafAccountFullNameToWithoutCumulativeTotals
-                                        },
-                                        reportConfig = reportConfig,
-                                        year = year,
-                                    )
-                                }
-
-                                is Config.Report.NetWorth -> {
-                                    netWorthReportGenerator.generate(
-                                        leafAccountFullNameToTotalsMap =
-                                        leafAccountFullNameToWithCumulativeTotals,
-                                        assetsRootAccount = config.assetsRootAccount,
-                                        liabilitiesRootAccount = config.liabilitiesRootAccount,
-                                        year = year,
-                                    )
-                                }
-
-                                is Config.Report.SavingsRate -> {
-                                    savingsRateReportGenerator.generate(
-                                        leafAccountFullNameToTotalsMap =
-                                        leafAccountFullNameToWithoutCumulativeTotals,
-                                        expensesWithoutTaxesFilter = reportConfig.expensesFilter,
-                                        taxesFilter = reportConfig.taxesFilter,
-                                        incomeFilter = reportConfig.incomeFilter,
-                                        expensesRootAccount = config.expenseRootAccount,
-                                        incomeRootAccount = config.incomeRootAccount,
-                                        year = year,
-                                    )
+                            if (monthYear >= outputSince) {
+                                writtenTransactionMonths.add(monthYear)
+                                TransactionsByMonthYear(
+                                    monthYear = monthYear,
+                                    transactions = transactionsForMonth,
+                                ).let {
+                                    transactionsWriter.write(it)
                                 }
                             }
                         }
+                    if (year >= outputSince.year) {
+                        config.reports
+                            .map { reportConfig ->
+                                when (reportConfig) {
+                                    is Config.Report.Normal -> {
+                                        val isCumulative = reportConfig.withCumulativeBalance
+                                            ?: cumulativeDeterminer
+                                                .isAccountTypeCumulative(reportConfig.accountType)
+                                        normalReportGenerator.generate(
+                                            accounts = result.accounts,
+                                            leafAccountFullNameToTotalsMap = if (isCumulative) {
+                                                leafAccountFullNameToWithCumulativeTotals
+                                            } else {
+                                                leafAccountFullNameToWithoutCumulativeTotals
+                                            },
+                                            reportConfig = reportConfig,
+                                            year = year,
+                                        )
+                                    }
+
+                                    is Config.Report.NetWorth -> {
+                                        netWorthReportGenerator.generate(
+                                            leafAccountFullNameToTotalsMap =
+                                            leafAccountFullNameToWithCumulativeTotals,
+                                            assetsRootAccount = config.assetsRootAccount,
+                                            liabilitiesRootAccount = config.liabilitiesRootAccount,
+                                            year = year,
+                                        )
+                                    }
+
+                                    is Config.Report.SavingsRate -> {
+                                        savingsRateReportGenerator.generate(
+                                            leafAccountFullNameToTotalsMap =
+                                            leafAccountFullNameToWithoutCumulativeTotals,
+                                            expensesWithoutTaxesFilter =
+                                            reportConfig.expensesFilter,
+                                            taxesFilter = reportConfig.taxesFilter,
+                                            incomeFilter = reportConfig.incomeFilter,
+                                            expensesRootAccount = config.expenseRootAccount,
+                                            incomeRootAccount = config.incomeRootAccount,
+                                            year = year,
+                                        )
+                                    }
+                                }
+                            }
+                    }
                 }
+            if (clearEmptyOverrideMonth) {
+                val monthFileName = outputSince.month.ordinal.plus(1).toString().padStart(2, '0')
+                val yearDir = File("output/transactions/${outputSince.year}")
+                val existingMonthFiles = yearDir.listFiles { _, name -> name.endsWith(".json") }
+                    ?: emptyArray()
+                for (file in existingMonthFiles) {
+                    val monthNum = file.nameWithoutExtension.toIntOrNull() ?: continue
+                    if (monthNum in 1..12) {
+                        val monthYear = MonthYear(
+                            month = Month.of(monthNum),
+                            year = outputSince.year,
+                        )
+                        if (monthYear >= outputSince && monthYear !in writtenTransactionMonths) {
+                            transactionsWriter.write(
+                                TransactionsByMonthYear(
+                                    monthYear = monthYear,
+                                    transactions = emptyList(),
+                                ),
+                            )
+                        }
+                    }
+                }
+                val overrideFile = File(yearDir, "$monthFileName.json")
+                if (overrideFile.exists() && outputSince !in writtenTransactionMonths) {
+                    transactionsWriter.write(
+                        TransactionsByMonthYear(
+                            monthYear = outputSince,
+                            transactions = emptyList(),
+                        ),
+                    )
+                }
+            }
             currentBalancesGenerator.generate(
                 txGroupConfig = config.txGroupConfig,
                 transactions = result.transactions,

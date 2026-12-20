@@ -141,4 +141,21 @@ class SqliteExtractorTest {
         assertEquals(1, tx1.splits.size)
         assertEquals("Assets:Checking", tx1.splits.first().accountName)
     }
+
+    @Test
+    fun testExtractExcludesEarlierLegacyDateInSameYear() {
+        executeSql(
+            """
+            INSERT INTO transactions VALUES ('tx_jan_legacy', 'usd', '', '20260115100000', '20260115100000', 'Jan Legacy');
+            INSERT INTO splits VALUES ('s1', 'tx_jan_legacy', 'bank_id', '', '', 'n', '1970-01-01 00:00:00', 1000, 100, 1000, 100, NULL);
+            INSERT INTO transactions VALUES ('tx_feb_std', 'usd', '', '2026-02-01 00:00:00', '2026-02-01 00:00:00', 'Feb Std');
+            INSERT INTO splits VALUES ('s2', 'tx_feb_std', 'bank_id', '', '', 'n', '1970-01-01 00:00:00', 500, 100, 500, 100, NULL);
+            """.trimIndent(),
+        )
+
+        val since = MonthYear(month = Month.FEBRUARY, year = 2026)
+        val data = extractor.extract(since, tempFile)
+
+        assertEquals(listOf("tx_feb_std"), data.transactions.map { it.id })
+    }
 }

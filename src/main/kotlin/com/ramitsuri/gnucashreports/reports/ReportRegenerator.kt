@@ -65,14 +65,14 @@ class ReportRegenerator(
         }
     }
 
-    suspend fun runNow() {
+    suspend fun runNow(force: Boolean = false) {
         val snapshotDirtyFrom: MonthYear?
         val snapshotFullRegen: Boolean
 
         stateMutex.withLock {
             pendingJob?.cancel()
             pendingJob = null
-            if (dirtyFrom == null && !fullRegen) {
+            if (!force && dirtyFrom == null && !fullRegen) {
                 return
             }
             snapshotDirtyFrom = dirtyFrom

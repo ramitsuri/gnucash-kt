@@ -66,16 +66,14 @@ class SqliteExtractor : Extractor {
         since: MonthYear,
         accountIdFullNameMap: Map<String, String>,
     ): List<Transaction> {
-        val sinceParamStandard = "${since.string()}-01 00:00:00"
         val monthStr = since.month.number.toString().padStart(2, '0')
         val sinceParamLegacy = "${since.year}${monthStr}01000000"
 
-        val query = "SELECT * FROM transactions WHERE post_date >= ? OR " +
+        val query = "SELECT * FROM transactions WHERE " +
             "REPLACE(REPLACE(REPLACE(post_date, '-', ''), ' ', ''), ':', '') >= ?"
         val transactions = prepareStatement(query).use { statement ->
             statement.queryTimeout = 30
-            statement.setString(1, sinceParamStandard)
-            statement.setString(2, sinceParamLegacy)
+            statement.setString(1, sinceParamLegacy)
             statement.executeQuery().use { transactionResultSet ->
                 Transaction
                     .getResultSetMatcher()

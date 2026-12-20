@@ -328,6 +328,9 @@ class InvalidTransactionException(message: String) :
 class InvalidAccountException(message: String) :
     LedgerException(message)
 
+class DuplicateAccountException(message: String) :
+    LedgerException(message)
+
 class CycleDetectedException(message: String) :
     LedgerException(message)
 

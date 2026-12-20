@@ -62,13 +62,11 @@ class LedgerWriter(
             throw InvalidAccountException("Invalid or unsupported accountType: $type")
         }
 
-        checkLockAndBackup(reader)
-
         val newGuid = TransactionDraft.generateGuid()
         val usdGuid = reader.resolveCurrencyGuid("USD")
 
+        // Validate DB preconditions before clearing stale locks or creating backups
         withConnection { conn ->
-            // Validate parent exists
             val parentExists = conn.prepareStatement(
                 "SELECT 1 FROM accounts WHERE guid = ?;",
             ).use { stmt ->
@@ -81,7 +79,6 @@ class LedgerWriter(
                 )
             }
 
-            // Validate no sibling with same name
             val siblingExists = conn.prepareStatement(
                 "SELECT 1 FROM accounts WHERE parent_guid = ? AND lower(name) = ?;",
             ).use { stmt ->
@@ -90,11 +87,15 @@ class LedgerWriter(
                 stmt.executeQuery().use { it.next() }
             }
             if (siblingExists) {
-                throw InvalidAccountException(
-                    "Account with name '$name' already exists under parent duplicate",
+                throw DuplicateAccountException(
+                    "Account with name '$name' already exists under parent '${dto.parentGuid}'.",
                 )
             }
+        }
 
+        checkLockAndBackup(reader)
+
+        withConnection { conn ->
             conn.autoCommit = false
             try {
                 conn.prepareStatement(
@@ -107,10 +108,7 @@ class LedgerWriter(
                 ).use { stmt ->
                     stmt.setString(1, newGuid)
                     stmt.setString(2, name)
-                    stmt.setString(
-                        3,
-                        dto.accountType,
-                    ) // Preserve exact case if they passed it differently, though spec says uppercase above. Let's pass dto.accountType
+                    stmt.setString(3, type)
                     stmt.setString(4, usdGuid)
                     stmt.setString(5, dto.parentGuid)
                     stmt.setString(6, dto.code ?: "")
@@ -142,8 +140,7 @@ class LedgerWriter(
         if (name.isEmpty()) throw InvalidAccountException("Account name cannot be empty.")
         if (name.contains(":")) throw InvalidAccountException("Account name cannot contain ':'.")
 
-        checkLockAndBackup(reader)
-
+        // Validate DB preconditions before clearing stale locks or creating backups
         withConnection { conn ->
             val accountType = conn.prepareStatement("SELECT account_type FROM accounts WHERE guid = ?;").use { stmt ->
                 stmt.setString(1, guid)
@@ -184,19 +181,23 @@ class LedgerWriter(
                 }
             }
             if (siblingExists) {
-                throw InvalidAccountException(
-                    "Account with name '$name' already exists under target parent duplicate",
+                throw DuplicateAccountException(
+                    "Account with name '$name' already exists under target parent '${dto.parentGuid}'.",
                 )
             }
 
-            // Cycle detection
+            // Cycle detection (also guards against pre-existing DB cycles)
             if (dto.parentGuid == guid) {
                 throw CycleDetectedException("Account cannot be its own parent.")
             }
+            val visited = HashSet<String>()
             var currentParent: String? = dto.parentGuid
-            while (currentParent != null) {
+            while (!currentParent.isNullOrEmpty()) {
                 if (currentParent == guid) {
                     throw CycleDetectedException("Cycle detected in account hierarchy.")
+                }
+                if (!visited.add(currentParent)) {
+                    throw CycleDetectedException("Existing cycle detected in account hierarchy.")
                 }
                 currentParent = conn.prepareStatement("SELECT parent_guid FROM accounts WHERE guid = ?;").use { stmt ->
                     stmt.setString(1, currentParent)
@@ -205,7 +206,11 @@ class LedgerWriter(
                     }
                 }
             }
+        }
 
+        checkLockAndBackup(reader)
+
+        withConnection { conn ->
             conn.autoCommit = false
             try {
                 conn.prepareStatement(
@@ -243,12 +248,21 @@ class LedgerWriter(
 
     private fun updateSlot(conn: Connection, guid: String, key: String, isTrue: Boolean) {
         if (isTrue) {
-            conn.prepareStatement(
+            val updated = conn.prepareStatement(
                 "UPDATE slots SET int64_val = 1, string_val = 'true' WHERE obj_guid = ? AND name = ?;",
             ).use { stmt ->
                 stmt.setString(1, guid)
                 stmt.setString(2, key)
                 stmt.executeUpdate()
+            }
+            if (updated == 0) {
+                conn.prepareStatement(
+                    "INSERT INTO slots (obj_guid, name, slot_type, int64_val, string_val) VALUES (?, ?, 4, 1, 'true');",
+                ).use { stmt ->
+                    stmt.setString(1, guid)
+                    stmt.setString(2, key)
+                    stmt.executeUpdate()
+                }
             }
         } else {
             conn.prepareStatement(
@@ -267,8 +281,7 @@ class LedgerWriter(
             dbPath,
         ),
     ) = writeLock.withLock {
-        checkLockAndBackup(reader)
-
+        // Validate DB preconditions before clearing stale locks or creating backups
         withConnection { conn ->
             val accountType = conn.prepareStatement("SELECT account_type FROM accounts WHERE guid = ?;").use { stmt ->
                 stmt.setString(1, guid)
@@ -306,7 +319,11 @@ class LedgerWriter(
                     "Cannot delete account: it has transactions.",
                 )
             }
+        }
 
+        checkLockAndBackup(reader)
+
+        withConnection { conn ->
             conn.autoCommit = false
             try {
                 conn.prepareStatement("DELETE FROM slots WHERE obj_guid = ?;").use { stmt ->
@@ -335,11 +352,25 @@ class LedgerWriter(
         writeLock.withLock {
             if (drafts.isEmpty()) return@withLock
 
-            // 1. Validate every draft before starting write transaction
+            // 1. Validate every draft and check for duplicate GUIDs within the batch
+            val seenTxGuids = HashSet<String>()
+            val seenSplitGuids = HashSet<String>()
             withConnection { conn ->
                 val existingAccountGuids = fetchAllAccountGuids(conn)
                 for (draft in drafts) {
                     validateDraft(draft, existingAccountGuids)
+                    if (!seenTxGuids.add(draft.guid)) {
+                        throw InvalidTransactionException(
+                            "Duplicate transaction GUID '${draft.guid}' in batch.",
+                        )
+                    }
+                    for (split in draft.splits) {
+                        if (!seenSplitGuids.add(split.guid)) {
+                            throw InvalidTransactionException(
+                                "Duplicate split GUID '${split.guid}' in batch.",
+                            )
+                        }
+                    }
                 }
             }
 
@@ -457,7 +488,7 @@ class LedgerWriter(
         draft: TransactionDraft,
         reader: LedgerReader = LedgerReader(dbPath),
     ) = writeLock.withLock {
-        // 1. Fetch existing post_date and splits
+        // 1. Fetch existing post_date and splits (read-only)
         val (oldPostDate, existingSplitGuids) = withConnection { conn ->
             val postDate = conn.prepareStatement(
                 "SELECT post_date FROM transactions WHERE guid = ?;",
@@ -480,13 +511,20 @@ class LedgerWriter(
             Pair(postDate, splits)
         }
 
-        // 2. Validate the draft
+        // 2. Ensure we are not changing the transaction GUID before touching locks or backups
+        if (guid != draft.guid) {
+            throw InvalidTransactionException(
+                "Changing the transaction GUID is not allowed during edit.",
+            )
+        }
+
+        // 3. Validate the draft
         withConnection { conn ->
             val existingAccountGuids = fetchAllAccountGuids(conn)
             validateDraft(draft, existingAccountGuids)
         }
 
-        // 3. Lock check
+        // 4. Lock check
         when (val lockState = reader.checkLock()) {
             is LockState.Stale -> reader.clearStaleLock()
             is LockState.Locked -> throw DatabaseLockedException(
@@ -496,15 +534,8 @@ class LedgerWriter(
             is LockState.Unlocked -> {}
         }
 
-        // 4. Backup before write
+        // 5. Backup before write
         BackupManager.createDailyBackupIfNeeded(dbPath, backupRetentionDays)
-
-        // 5. Ensure we are not changing the transaction GUID
-        if (guid != draft.guid) {
-            throw InvalidTransactionException(
-                "Changing the transaction GUID is not allowed during edit.",
-            )
-        }
 
         // 6. Update transaction and splits inside ONE SQLite transaction
         withConnection { conn ->
@@ -525,56 +556,60 @@ class LedgerWriter(
                 val payloadSplitGuids = draft.splits.map { it.guid }.toSet()
 
                 // Update or Insert splits
-                val updateSplitStmt = conn.prepareStatement(
+                conn.prepareStatement(
                     "UPDATE splits SET account_guid = ?, memo = ?, action = ?, value_num = ?, " +
-                        "value_denom = 100, quantity_num = ?, quantity_denom = 100 " +
+                        "value_denom = ?, quantity_num = ?, quantity_denom = ? " +
                         "WHERE guid = ? AND tx_guid = ?;",
-                )
-                val insertSplitStmt = conn.prepareStatement(
-                    "INSERT INTO splits (guid, tx_guid, account_guid, memo, action, " +
-                        "reconcile_state, reconcile_date, value_num, value_denom, " +
-                        "quantity_num, quantity_denom, lot_guid) VALUES (?, ?, ?, ?, ?, 'n', " +
-                        "'1970-01-01 00:00:00', ?, 100, ?, 100, NULL);",
-                )
-
-                for (split in draft.splits) {
-                    if (existingSplitGuids.contains(split.guid)) {
-                        // UPDATE in place
-                        updateSplitStmt.setString(1, split.accountGuid)
-                        updateSplitStmt.setString(2, split.memo)
-                        updateSplitStmt.setString(3, split.action)
-                        updateSplitStmt.setLong(4, split.valueNum)
-                        updateSplitStmt.setLong(5, split.quantityNum)
-                        updateSplitStmt.setString(6, split.guid)
-                        updateSplitStmt.setString(7, guid)
-                        updateSplitStmt.executeUpdate()
-                    } else {
-                        // INSERT new split
-                        insertSplitStmt.setString(1, split.guid)
-                        insertSplitStmt.setString(2, guid)
-                        insertSplitStmt.setString(3, split.accountGuid)
-                        insertSplitStmt.setString(4, split.memo)
-                        insertSplitStmt.setString(5, split.action)
-                        insertSplitStmt.setLong(6, split.valueNum)
-                        insertSplitStmt.setLong(7, split.quantityNum)
-                        insertSplitStmt.executeUpdate()
+                ).use { updateSplitStmt ->
+                    conn.prepareStatement(
+                        "INSERT INTO splits (guid, tx_guid, account_guid, memo, action, " +
+                            "reconcile_state, reconcile_date, value_num, value_denom, " +
+                            "quantity_num, quantity_denom, lot_guid) VALUES (?, ?, ?, ?, ?, ?, " +
+                            "'1970-01-01 00:00:00', ?, ?, ?, ?, NULL);",
+                    ).use { insertSplitStmt ->
+                        for (split in draft.splits) {
+                            if (existingSplitGuids.contains(split.guid)) {
+                                // UPDATE in place
+                                updateSplitStmt.setString(1, split.accountGuid)
+                                updateSplitStmt.setString(2, split.memo)
+                                updateSplitStmt.setString(3, split.action)
+                                updateSplitStmt.setLong(4, split.valueNum)
+                                updateSplitStmt.setLong(5, split.valueDenom)
+                                updateSplitStmt.setLong(6, split.quantityNum)
+                                updateSplitStmt.setLong(7, split.quantityDenom)
+                                updateSplitStmt.setString(8, split.guid)
+                                updateSplitStmt.setString(9, guid)
+                                updateSplitStmt.executeUpdate()
+                            } else {
+                                // INSERT new split
+                                insertSplitStmt.setString(1, split.guid)
+                                insertSplitStmt.setString(2, guid)
+                                insertSplitStmt.setString(3, split.accountGuid)
+                                insertSplitStmt.setString(4, split.memo)
+                                insertSplitStmt.setString(5, split.action)
+                                insertSplitStmt.setString(6, split.reconcileState.ifEmpty { "n" })
+                                insertSplitStmt.setLong(7, split.valueNum)
+                                insertSplitStmt.setLong(8, split.valueDenom)
+                                insertSplitStmt.setLong(9, split.quantityNum)
+                                insertSplitStmt.setLong(10, split.quantityDenom)
+                                insertSplitStmt.executeUpdate()
+                            }
+                        }
                     }
                 }
-                updateSplitStmt.close()
-                insertSplitStmt.close()
 
                 // Delete absent splits
                 val splitsToDelete = existingSplitGuids - payloadSplitGuids
                 if (splitsToDelete.isNotEmpty()) {
-                    val deleteStmt = conn.prepareStatement(
+                    conn.prepareStatement(
                         "DELETE FROM splits WHERE guid = ? AND tx_guid = ?;",
-                    )
-                    for (splitGuid in splitsToDelete) {
-                        deleteStmt.setString(1, splitGuid)
-                        deleteStmt.setString(2, guid)
-                        deleteStmt.executeUpdate()
+                    ).use { deleteStmt ->
+                        for (splitGuid in splitsToDelete) {
+                            deleteStmt.setString(1, splitGuid)
+                            deleteStmt.setString(2, guid)
+                            deleteStmt.executeUpdate()
+                        }
                     }
-                    deleteStmt.close()
                 }
 
                 // Post-write verification
@@ -603,6 +638,13 @@ class LedgerWriter(
         }
         if (draft.currencyGuid.trim().isEmpty()) {
             throw InvalidTransactionException("Currency GUID cannot be empty.")
+        }
+        try {
+            DateNormalization.parseMonthYear(draft.postDate)
+        } catch (e: IllegalArgumentException) {
+            throw InvalidTransactionException(
+                e.message ?: "Invalid postDate '${draft.postDate}'.",
+            )
         }
         if (!hex32Regex.matches(draft.guid)) {
             val msg = "Transaction GUID '${draft.guid}' is invalid. " +

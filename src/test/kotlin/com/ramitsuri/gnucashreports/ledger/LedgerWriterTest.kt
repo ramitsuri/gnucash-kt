@@ -606,6 +606,35 @@ class LedgerWriterTest {
         assertFailsWith<InvalidTransactionException> {
             store.editTransaction(txGuid, editDraftDiffGuid)
         }
+
+        // 5. Invalid postDate rejected before touching the DB
+        val badDateDraft = editDraft2.copy(postDate = "2026-02-30")
+        assertFailsWith<InvalidTransactionException> {
+            store.editTransaction(txGuid, badDateDraft)
+        }
+
+        // 6. Duplicate transaction GUID within the same batch rejected
+        val dupDraft = TransactionDraft(
+            guid = "55555555555555555555555555555555",
+            currencyGuid = "usd_guid",
+            postDate = "2026-10-24 12:00:00",
+            description = "Dup Batch",
+            splits = listOf(
+                SplitDraft(
+                    guid = "55555555555555555555555555555556",
+                    accountGuid = "exp_groc_guid",
+                    valueNum = 100,
+                ),
+                SplitDraft(
+                    guid = "55555555555555555555555555555557",
+                    accountGuid = "card_guid",
+                    valueNum = -100,
+                ),
+            ),
+        )
+        assertFailsWith<InvalidTransactionException> {
+            store.commitBatch(listOf(dupDraft, dupDraft))
+        }
     }
 
     @Test

@@ -5,6 +5,7 @@ package com.ramitsuri.gnucashreports.api
 import com.ramitsuri.gnucashreports.ledger.AccountNotEmptyException
 import com.ramitsuri.gnucashreports.ledger.CycleDetectedException
 import com.ramitsuri.gnucashreports.ledger.DatabaseLockedException
+import com.ramitsuri.gnucashreports.ledger.DuplicateAccountException
 import com.ramitsuri.gnucashreports.ledger.DuplicateGuidConflictException
 import com.ramitsuri.gnucashreports.ledger.InvalidAccountException
 import com.ramitsuri.gnucashreports.ledger.InvalidTransactionException
@@ -61,15 +62,18 @@ fun StatusPagesConfig.configureApiStatusPages() {
         )
     }
     exception<InvalidAccountException> { call, cause ->
-        val code = if (cause.message?.contains("duplicate", ignoreCase = true) == true) {
-            "DUPLICATE_ACCOUNT"
-        } else {
-            "INVALID_INPUT"
-        }
-        val statusCode = if (code == "DUPLICATE_ACCOUNT") HttpStatusCode.Conflict else HttpStatusCode.BadRequest
         call.respond(
-            statusCode,
-            ErrorResponse(error = code, message = cause.message ?: "Invalid input"),
+            HttpStatusCode.BadRequest,
+            ErrorResponse(error = "INVALID_INPUT", message = cause.message ?: "Invalid input"),
+        )
+    }
+    exception<DuplicateAccountException> { call, cause ->
+        call.respond(
+            HttpStatusCode.Conflict,
+            ErrorResponse(
+                error = "DUPLICATE_ACCOUNT",
+                message = cause.message ?: "Account already exists",
+            ),
         )
     }
     exception<CycleDetectedException> { call, cause ->
