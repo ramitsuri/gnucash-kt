@@ -157,6 +157,151 @@ class LedgerWriter(
             onMutation(deletedMonthYear)
         }
 
+    fun editTransaction(
+        guid: String,
+        draft: TransactionDraft,
+        reader: LedgerReader = LedgerReader(dbPath),
+    ) = writeLock.withLock {
+        // 1. Fetch existing post_date and splits
+        val (oldPostDate, existingSplitGuids) = withConnection { conn ->
+            val postDate = conn.prepareStatement(
+                "SELECT post_date FROM transactions WHERE guid = ?;",
+            ).use { stmt ->
+                stmt.setString(1, guid)
+                stmt.executeQuery().use { rs ->
+                    if (rs.next()) rs.getString("post_date") else null
+                }
+            } ?: throw NotFoundException("Transaction with GUID '$guid' not found.")
+
+            val splits = mutableSetOf<String>()
+            conn.prepareStatement("SELECT guid FROM splits WHERE tx_guid = ?;").use { stmt ->
+                stmt.setString(1, guid)
+                stmt.executeQuery().use { rs ->
+                    while (rs.next()) {
+                        splits.add(rs.getString("guid"))
+                    }
+                }
+            }
+            Pair(postDate, splits)
+        }
+
+        // 2. Validate the draft
+        withConnection { conn ->
+            val existingAccountGuids = fetchAllAccountGuids(conn)
+            validateDraft(draft, existingAccountGuids)
+        }
+
+        // 3. Lock check
+        when (val lockState = reader.checkLock()) {
+            is LockState.Stale -> reader.clearStaleLock()
+            is LockState.Locked -> throw DatabaseLockedException(
+                lockState.hostname,
+                lockState.pid,
+            )
+            is LockState.Unlocked -> {}
+        }
+
+        // 4. Backup before write
+        BackupManager.createDailyBackupIfNeeded(dbPath, backupRetentionDays)
+
+        // 5. Ensure we are not changing the transaction GUID
+        if (guid != draft.guid) {
+            throw InvalidTransactionException(
+                "Changing the transaction GUID is not allowed during edit.",
+            )
+        }
+
+        // 6. Update transaction and splits inside ONE SQLite transaction
+        withConnection { conn ->
+            conn.autoCommit = false
+            try {
+                // Update transaction
+                conn.prepareStatement(
+                    "UPDATE transactions SET num = ?, post_date = ?, description = ? " +
+                        "WHERE guid = ?;",
+                ).use { stmt ->
+                    stmt.setString(1, draft.num)
+                    stmt.setString(2, DateNormalization.normalizeToGnuCashDate(draft.postDate))
+                    stmt.setString(3, draft.description)
+                    stmt.setString(4, guid)
+                    stmt.executeUpdate()
+                }
+
+                val payloadSplitGuids = draft.splits.map { it.guid }.toSet()
+
+                // Update or Insert splits
+                val updateSplitStmt = conn.prepareStatement(
+                    "UPDATE splits SET account_guid = ?, memo = ?, action = ?, value_num = ?, " +
+                        "value_denom = 100, quantity_num = ?, quantity_denom = 100 " +
+                        "WHERE guid = ? AND tx_guid = ?;",
+                )
+                val insertSplitStmt = conn.prepareStatement(
+                    "INSERT INTO splits (guid, tx_guid, account_guid, memo, action, " +
+                        "reconcile_state, reconcile_date, value_num, value_denom, " +
+                        "quantity_num, quantity_denom, lot_guid) VALUES (?, ?, ?, ?, ?, 'n', " +
+                        "'1970-01-01 00:00:00', ?, 100, ?, 100, NULL);",
+                )
+
+                for (split in draft.splits) {
+                    if (existingSplitGuids.contains(split.guid)) {
+                        // UPDATE in place
+                        updateSplitStmt.setString(1, split.accountGuid)
+                        updateSplitStmt.setString(2, split.memo)
+                        updateSplitStmt.setString(3, split.action)
+                        updateSplitStmt.setLong(4, split.valueNum)
+                        updateSplitStmt.setLong(5, split.quantityNum)
+                        updateSplitStmt.setString(6, split.guid)
+                        updateSplitStmt.setString(7, guid)
+                        updateSplitStmt.executeUpdate()
+                    } else {
+                        // INSERT new split
+                        insertSplitStmt.setString(1, split.guid)
+                        insertSplitStmt.setString(2, guid)
+                        insertSplitStmt.setString(3, split.accountGuid)
+                        insertSplitStmt.setString(4, split.memo)
+                        insertSplitStmt.setString(5, split.action)
+                        insertSplitStmt.setLong(6, split.valueNum)
+                        insertSplitStmt.setLong(7, split.quantityNum)
+                        insertSplitStmt.executeUpdate()
+                    }
+                }
+                updateSplitStmt.close()
+                insertSplitStmt.close()
+
+                // Delete absent splits
+                val splitsToDelete = existingSplitGuids - payloadSplitGuids
+                if (splitsToDelete.isNotEmpty()) {
+                    val deleteStmt = conn.prepareStatement(
+                        "DELETE FROM splits WHERE guid = ? AND tx_guid = ?;",
+                    )
+                    for (splitGuid in splitsToDelete) {
+                        deleteStmt.setString(1, splitGuid)
+                        deleteStmt.setString(2, guid)
+                        deleteStmt.executeUpdate()
+                    }
+                    deleteStmt.close()
+                }
+
+                // Post-write verification
+                verifyPostWriteIntegrity(conn, guid)
+                conn.commit()
+            } catch (e: Exception) {
+                conn.rollback()
+                throw e
+            } finally {
+                conn.autoCommit = true
+            }
+        }
+
+        // 7. Invoke onMutation callback
+        val deletedMonthYear = DateNormalization.parseMonthYear(oldPostDate)
+        val newMonthYear = DateNormalization.parseMonthYear(draft.postDate)
+        onMutation(deletedMonthYear)
+        if (deletedMonthYear != newMonthYear) {
+            onMutation(newMonthYear)
+        }
+    }
+
     private fun validateDraft(draft: TransactionDraft, validAccountGuids: Set<String>) {
         if (draft.description.trim().isEmpty()) {
             throw InvalidTransactionException("Transaction description cannot be empty.")

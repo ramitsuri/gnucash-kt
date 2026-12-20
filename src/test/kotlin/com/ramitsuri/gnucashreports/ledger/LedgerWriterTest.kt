@@ -518,6 +518,97 @@ class LedgerWriterTest {
     }
 
     @Test
+    fun testEditTransactionSuccessAndFailure() {
+        val txGuid = "11111111111111111111111111111111"
+        val splitGuid1 = "11111111111111111111111111111112"
+        val splitGuid2 = "11111111111111111111111111111113"
+        val draft = TransactionDraft(
+            guid = txGuid,
+            currencyGuid = "usd_guid",
+            postDate = "20261024120000",
+            description = "Original Description",
+            splits = listOf(
+                SplitDraft(guid = splitGuid1, accountGuid = "card_guid", valueNum = -1000),
+                SplitDraft(guid = splitGuid2, accountGuid = "exp_groc_guid", valueNum = 1000),
+            ),
+        )
+
+        store.commitTransaction(draft)
+        assertEquals(1, store.fetchAccountTransactionCount("card_guid"))
+        mutatedMonths.clear()
+
+        // 1. Edit with unchanged GUID but changed description, amount, keeping splits
+        val editDraft1 = draft.copy(
+            description = "Edited Description",
+            splits = listOf(
+                SplitDraft(
+                    guid = splitGuid1,
+                    accountGuid = "card_guid",
+                    valueNum = -1500,
+                    memo = "Updated Memo",
+                ),
+                SplitDraft(guid = splitGuid2, accountGuid = "exp_groc_guid", valueNum = 1500),
+            ),
+        )
+
+        store.editTransaction(txGuid, editDraft1)
+
+        // Ensure month mutated once since post_date didn't change
+        assertEquals(1, mutatedMonths.size)
+        assertEquals(MonthYear(month = Month.OCTOBER, year = 2026), mutatedMonths[0])
+
+        var history = store.fetchAccountHistory("card_guid")
+        assertEquals(1, history.size)
+        assertEquals("Edited Description", history[0].description)
+        assertEquals(-1500, history[0].netAmount)
+        assertEquals("Updated Memo", history[0].splits.first { it.guid == splitGuid1 }.memo)
+
+        mutatedMonths.clear()
+
+        // 2. Edit changing the post_date, deleting one split and adding another
+        val splitGuid3 = "11111111111111111111111111111114"
+        val editDraft2 = editDraft1.copy(
+            postDate = "20261101120000",
+            splits = listOf(
+                SplitDraft(
+                    guid = splitGuid1,
+                    accountGuid = "card_guid",
+                    valueNum = -1500,
+                    memo = "Updated Memo",
+                ),
+                // deleting splitGuid2, inserting splitGuid3
+                SplitDraft(guid = splitGuid3, accountGuid = "income_guid", valueNum = 1500),
+            ),
+        )
+
+        store.editTransaction(txGuid, editDraft2)
+
+        // We expect TWO mutations: Oct 2026 (old date) and Nov 2026 (new date)
+        assertEquals(2, mutatedMonths.size)
+        assertTrue(mutatedMonths.contains(MonthYear(month = Month.OCTOBER, year = 2026)))
+        assertTrue(mutatedMonths.contains(MonthYear(month = Month.NOVEMBER, year = 2026)))
+
+        history = store.fetchAccountHistory("card_guid")
+        assertEquals(1, history.size)
+        assertEquals(txGuid, history[0].txGuid)
+        // ensure splitGuid2 is gone
+        assertTrue(store.fetchAccountHistory("exp_groc_guid").isEmpty())
+        // ensure splitGuid3 is present
+        assertEquals(1, store.fetchAccountHistory("income_guid").size)
+
+        // 3. Edit failure: targeting non-existent GUID
+        assertFailsWith<NotFoundException> {
+            store.editTransaction("33333333333333333333333333333333", editDraft2)
+        }
+
+        // 4. Edit failure: trying to change the transaction GUID
+        val editDraftDiffGuid = editDraft2.copy(guid = "44444444444444444444444444444444")
+        assertFailsWith<InvalidTransactionException> {
+            store.editTransaction(txGuid, editDraftDiffGuid)
+        }
+    }
+
+    @Test
     fun testGoldenRowByRowDiffVsSwift() {
         val txGuid = "a1b2c3d4e5f607182930415263748596"
         val s1Guid = "f1e2d3c4b5a697887766554433221100"

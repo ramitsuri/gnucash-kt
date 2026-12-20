@@ -7,6 +7,7 @@ import com.ramitsuri.gnucashreports.reports.ReportRegenerator
 import io.ktor.client.request.delete
 import io.ktor.client.request.get
 import io.ktor.client.request.post
+import io.ktor.client.request.put
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
@@ -492,5 +493,203 @@ class ApiServerTest {
         val histData = json.decodeFromString<HistoryIndexResponse>(histResp.bodyAsText())
         assertTrue(histData.merchantMap.isEmpty())
         assertTrue(histData.descriptionItems.isEmpty())
+    }
+
+    @Test
+    fun testEditTransactionFlow() = testApplication {
+        val config = createConfig()
+        val reader = LedgerReader(tempFile.absolutePath)
+        val writer = LedgerWriter(tempFile.absolutePath)
+        val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        val reportRegenerator =
+            ReportRegenerator(config = config, scope = scope, onGenerate = { _, _, _ -> })
+
+        application {
+            apiModule(config, reader, writer, reportRegenerator)
+        }
+
+        val txGuid = "b1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d5"
+        val split1Guid = "22222222222222222222222222222201"
+        val split2Guid = "22222222222222222222222222222202"
+
+        val batchReq = BatchTransactionsRequest(
+            transactions = listOf(
+                TransactionDraftDto(
+                    guid = txGuid,
+                    currencyGuid = usdCurrencyGuid,
+                    postDate = "2026-02-23 10:00:00",
+                    description = "Original Description",
+                    splits = listOf(
+                        SplitDraftDto(
+                            guid = split1Guid,
+                            accountGuid = expensesAccountGuid,
+                            valueNum = 2550L,
+                            valueDenom = 100L,
+                        ),
+                        SplitDraftDto(
+                            guid = split2Guid,
+                            accountGuid = checkingAccountGuid,
+                            valueNum = -2550L,
+                            valueDenom = 100L,
+                        ),
+                    ),
+                ),
+            ),
+        )
+
+        client.post("/api/transactions/batch") {
+            contentType(ContentType.Application.Json)
+            setBody(json.encodeToString(BatchTransactionsRequest.serializer(), batchReq))
+        }
+
+        val editReq = TransactionDraftDto(
+            guid = txGuid,
+            currencyGuid = usdCurrencyGuid,
+            postDate = "2026-02-24 10:00:00",
+            description = "Edited Description",
+            splits = listOf(
+                SplitDraftDto(
+                    guid = split1Guid,
+                    accountGuid = expensesAccountGuid,
+                    valueNum = 3000L,
+                    valueDenom = 100L,
+                ),
+                SplitDraftDto(
+                    guid = split2Guid,
+                    accountGuid = checkingAccountGuid,
+                    valueNum = -3000L,
+                    valueDenom = 100L,
+                ),
+            ),
+        )
+
+        val editResp = client.put("/api/transactions/$txGuid") {
+            contentType(ContentType.Application.Json)
+            setBody(json.encodeToString(TransactionDraftDto.serializer(), editReq))
+        }
+
+        assertEquals(HttpStatusCode.OK, editResp.status)
+        val editedDto = json.decodeFromString<TransactionDraftDto>(editResp.bodyAsText())
+        assertEquals("Edited Description", editedDto.description)
+        assertEquals("2026-02-24 10:00:00", editedDto.postDate)
+        assertEquals(3000L, editedDto.splits[0].valueNum)
+
+        // Verify balance after edit
+        val balResp = client.get("/api/accounts/$checkingAccountGuid/balance")
+        val balData = json.decodeFromString<AccountBalanceDto>(balResp.bodyAsText())
+        assertEquals(-3000L, balData.balanceCents)
+    }
+
+    @Test
+    fun testEditTransaction_NotFound() = testApplication {
+        val config = createConfig()
+        val reader = LedgerReader(tempFile.absolutePath)
+        val writer = LedgerWriter(tempFile.absolutePath)
+        val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        val reportRegenerator =
+            ReportRegenerator(config = config, scope = scope, onGenerate = { _, _, _ -> })
+
+        application {
+            apiModule(config, reader, writer, reportRegenerator)
+        }
+
+        val editReq = TransactionDraftDto(
+            guid = "nonexistentguid1234567890123456",
+            currencyGuid = usdCurrencyGuid,
+            postDate = "2026-02-24 10:00:00",
+            description = "Edited Description",
+            splits = listOf(
+                SplitDraftDto(
+                    accountGuid = expensesAccountGuid,
+                    valueNum = 3000L,
+                    valueDenom = 100L,
+                ),
+                SplitDraftDto(
+                    accountGuid = checkingAccountGuid,
+                    valueNum = -3000L,
+                    valueDenom = 100L,
+                ),
+            ),
+        )
+
+        val editResp = client.put("/api/transactions/nonexistentguid1234567890123456") {
+            contentType(ContentType.Application.Json)
+            setBody(json.encodeToString(TransactionDraftDto.serializer(), editReq))
+        }
+
+        assertEquals(HttpStatusCode.NotFound, editResp.status)
+    }
+
+    @Test
+    fun testEditTransaction_BadRequest() = testApplication {
+        val config = createConfig()
+        val reader = LedgerReader(tempFile.absolutePath)
+        val writer = LedgerWriter(tempFile.absolutePath)
+        val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        val reportRegenerator =
+            ReportRegenerator(config = config, scope = scope, onGenerate = { _, _, _ -> })
+
+        application {
+            apiModule(config, reader, writer, reportRegenerator)
+        }
+
+        val txGuid = "c1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d6"
+        val batchReq = BatchTransactionsRequest(
+            transactions = listOf(
+                TransactionDraftDto(
+                    guid = txGuid,
+                    currencyGuid = usdCurrencyGuid,
+                    postDate = "2026-02-23 10:00:00",
+                    description = "Original Description",
+                    splits = listOf(
+                        SplitDraftDto(
+                            accountGuid = expensesAccountGuid,
+                            valueNum = 2550L,
+                            valueDenom = 100L,
+                        ),
+                        SplitDraftDto(
+                            accountGuid = checkingAccountGuid,
+                            valueNum = -2550L,
+                            valueDenom = 100L,
+                        ),
+                    ),
+                ),
+            ),
+        )
+
+        client.post("/api/transactions/batch") {
+            contentType(ContentType.Application.Json)
+            setBody(json.encodeToString(BatchTransactionsRequest.serializer(), batchReq))
+        }
+
+        val editReq = TransactionDraftDto(
+            guid = txGuid,
+            currencyGuid = usdCurrencyGuid,
+            postDate = "2026-02-24 10:00:00",
+            description = "Edited Description",
+            splits = listOf(
+                SplitDraftDto(
+                    accountGuid = expensesAccountGuid,
+                    // Unbalanced!
+                    valueNum = 3000L,
+                    valueDenom = 100L,
+                ),
+                SplitDraftDto(
+                    accountGuid = checkingAccountGuid,
+                    // Unbalanced!
+                    valueNum = -2550L,
+                    valueDenom = 100L,
+                ),
+            ),
+        )
+
+        val editResp = client.put("/api/transactions/$txGuid") {
+            contentType(ContentType.Application.Json)
+            setBody(json.encodeToString(TransactionDraftDto.serializer(), editReq))
+        }
+
+        assertEquals(HttpStatusCode.BadRequest, editResp.status)
+        val error = json.decodeFromString<ErrorResponse>(editResp.bodyAsText())
+        assertEquals("UNBALANCED_TRANSACTION", error.error)
     }
 }

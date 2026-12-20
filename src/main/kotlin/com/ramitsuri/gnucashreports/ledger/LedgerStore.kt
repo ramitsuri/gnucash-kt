@@ -25,6 +25,9 @@ class LedgerStore(
 
     fun commitBatch(drafts: List<TransactionDraft>) = writer.commitBatch(drafts, reader)
 
+    fun editTransaction(guid: String, draft: TransactionDraft) =
+        writer.editTransaction(guid, draft, reader)
+
     fun deleteTransaction(guid: String) = writer.deleteTransaction(guid, reader)
 
     fun resolveCurrencyGuid(mnemonic: String = "USD"): String = reader.resolveCurrencyGuid(mnemonic)

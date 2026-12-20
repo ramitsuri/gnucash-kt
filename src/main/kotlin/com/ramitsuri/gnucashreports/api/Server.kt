@@ -24,6 +24,7 @@ import io.ktor.server.response.respond
 import io.ktor.server.routing.delete
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
+import io.ktor.server.routing.put
 import io.ktor.server.routing.routing
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
@@ -273,6 +274,92 @@ fun Application.apiModule(
                     txGuids = drafts.map { it.guid },
                 ),
             )
+        }
+
+        put("/api/transactions/{guid}") {
+            val guid = call.parameters["guid"]
+                ?: throw IllegalArgumentException("Transaction GUID required")
+
+            val dto = call.receive<TransactionDraftDto>()
+
+            val defaultCurrencyGuid = try {
+                reader.resolveCurrencyGuid("USD")
+            } catch (_: Exception) {
+                ""
+            }
+
+            val txGuid = if (dto.guid.isNullOrBlank()) {
+                guid
+            } else {
+                dto.guid
+            }
+
+            if (txGuid != guid) {
+                throw IllegalArgumentException("GUID in path and payload must match")
+            }
+
+            val currGuid = if (dto.currencyGuid.isNullOrBlank()) {
+                defaultCurrencyGuid
+            } else {
+                dto.currencyGuid
+            }
+
+            val splits = dto.splits.map { splitDto ->
+                val sGuid = if (splitDto.guid.isNullOrBlank()) {
+                    SplitDraft.generateGuid()
+                } else {
+                    splitDto.guid
+                }
+                val valNum = splitDto.valueNum
+                val qtyNum = splitDto.quantityNum ?: valNum
+                SplitDraft(
+                    guid = sGuid,
+                    accountGuid = splitDto.accountGuid,
+                    memo = splitDto.memo,
+                    action = splitDto.action,
+                    reconcileState = splitDto.reconcileState.ifBlank { "n" },
+                    valueNum = valNum,
+                    valueDenom = splitDto.valueDenom,
+                    quantityNum = qtyNum,
+                    quantityDenom = splitDto.quantityDenom,
+                )
+            }
+
+            val draft = TransactionDraft(
+                guid = txGuid,
+                currencyGuid = currGuid,
+                num = dto.num,
+                postDate = dto.postDate,
+                enterDate = dto.enterDate,
+                description = dto.description,
+                splits = splits,
+            )
+
+            writer.editTransaction(txGuid, draft, reader)
+
+            val updatedDto = TransactionDraftDto(
+                guid = draft.guid,
+                currencyGuid = draft.currencyGuid,
+                num = draft.num,
+                postDate = draft.postDate,
+                enterDate = draft.enterDate,
+                description = draft.description,
+                splits = draft.splits.map { split ->
+                    SplitDraftDto(
+                        guid = split.guid,
+                        accountGuid = split.accountGuid,
+                        memo = split.memo,
+                        action = split.action,
+                        reconcileState = split.reconcileState,
+                        valueNum = split.valueNum,
+                        valueDenom = split.valueDenom,
+                        quantityNum = split.quantityNum,
+                        quantityDenom = split.quantityDenom,
+                    )
+                },
+            )
+
+            call.respond(io.ktor.http.HttpStatusCode.OK, updatedDto)
         }
 
         delete("/api/transactions/{guid}") {
