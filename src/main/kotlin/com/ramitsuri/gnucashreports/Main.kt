@@ -25,11 +25,15 @@ import kotlinx.datetime.Month
 import kotlinx.datetime.TimeZone
 import kotlinx.serialization.json.Json
 
-fun main() {
-    val config = File("input/config.json")
-        .readText()
-        .let { Json.decodeFromString<Config>(it) }
-    generateReports(config)
+fun main(args: Array<String>) {
+    if (args.firstOrNull() == "server") {
+        com.ramitsuri.gnucashreports.api.startServer()
+    } else {
+        val config = File("input/config.json")
+            .readText()
+            .let { Json.decodeFromString<Config>(it) }
+        generateReports(config)
+    }
 }
 
 fun generateReports(config: Config, sinceOverride: MonthYear? = null, fullRegen: Boolean = false) {

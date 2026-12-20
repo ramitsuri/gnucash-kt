@@ -23,9 +23,16 @@ dependencies {
     implementation(libs.kotlin.immutable.collections)
     implementation(libs.sqlite.jdbc)
     implementation(libs.serialization)
+    implementation(libs.ktor.server.core)
+    implementation(libs.ktor.server.cio)
+    implementation(libs.ktor.server.content.negotiation)
+    implementation(libs.ktor.serialization.kotlinx.json)
+    implementation(libs.ktor.server.status.pages)
+    implementation(libs.logback.classic)
 
     testImplementation(kotlin("test"))
     testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation(libs.ktor.server.test.host)
 }
 
 tasks.test {
@@ -48,5 +55,5 @@ ktlint {
 }
 
 tasks.shadowJar {
-    minimize()
+    // minimize() is disabled so Ktor/SLF4J/SQLite classes are not stripped at runtime
 }
