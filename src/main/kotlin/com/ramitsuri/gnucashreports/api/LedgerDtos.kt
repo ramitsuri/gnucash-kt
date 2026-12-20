@@ -294,3 +294,30 @@ fun HistoryIndex.toResponse(): HistoryIndexResponse = HistoryIndexResponse(
     merchantMap = merchantMap.mapValues { entry -> entry.value.map { it.toDto() } },
     descriptionItems = descriptionItems.map { it.toDto() },
 )
+
+@Serializable
+data class CreateAccountRequest(
+    val name: String,
+    val accountType: String,
+    val parentGuid: String,
+    val code: String? = null,
+    val description: String? = null,
+    val placeholder: Boolean? = null,
+    val hidden: Boolean? = null,
+)
+
+@Serializable
+data class UpdateAccountRequest(
+    val name: String,
+    val parentGuid: String,
+    val code: String? = null,
+    val description: String? = null,
+    val placeholder: Boolean,
+    val hidden: Boolean,
+)
+
+@Serializable
+data class DeleteAccountResponse(
+    val deleted: Boolean,
+    val guid: String,
+)

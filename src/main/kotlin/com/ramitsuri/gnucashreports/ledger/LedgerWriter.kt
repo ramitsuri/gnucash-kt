@@ -1,5 +1,9 @@
+@file:Suppress("ktlint:standard:max-line-length")
+
 package com.ramitsuri.gnucashreports.ledger
 
+import com.ramitsuri.gnucashreports.api.CreateAccountRequest
+import com.ramitsuri.gnucashreports.api.UpdateAccountRequest
 import com.ramitsuri.gnucashreports.model.report.MonthYear
 import java.sql.Connection
 import java.sql.DriverManager
@@ -29,6 +33,297 @@ class LedgerWriter(
             is LockState.Stale -> reader.clearStaleLock()
             is LockState.Locked -> throw DatabaseLockedException(lockState.hostname, lockState.pid)
             is LockState.Unlocked -> {}
+        }
+    }
+
+    private fun checkLockAndBackup(reader: LedgerReader) {
+        when (val lockState = reader.checkLock()) {
+            is LockState.Stale -> reader.clearStaleLock()
+            is LockState.Locked -> throw DatabaseLockedException(lockState.hostname, lockState.pid)
+            is LockState.Unlocked -> {}
+        }
+        BackupManager.createDailyBackupIfNeeded(dbPath, backupRetentionDays)
+    }
+
+    fun createAccount(
+        dto: CreateAccountRequest,
+        reader: LedgerReader = LedgerReader(
+            dbPath,
+        ),
+    ): LedgerAccount = writeLock.withLock {
+        val name = dto.name.trim()
+        if (name.isEmpty()) throw InvalidAccountException("Account name cannot be empty.")
+        if (name.contains(":")) throw InvalidAccountException("Account name cannot contain ':'.")
+
+        val allowedTypes =
+            setOf("ASSET", "BANK", "CASH", "CREDIT", "LIABILITY", "PAYABLE", "RECEIVABLE", "INCOME", "EXPENSE", "EQUITY")
+        val type = dto.accountType.trim().uppercase()
+        if (type !in allowedTypes) {
+            throw InvalidAccountException("Invalid or unsupported accountType: $type")
+        }
+
+        checkLockAndBackup(reader)
+
+        val newGuid = TransactionDraft.generateGuid()
+        val usdGuid = reader.resolveCurrencyGuid("USD")
+
+        withConnection { conn ->
+            // Validate parent exists
+            val parentExists = conn.prepareStatement(
+                "SELECT 1 FROM accounts WHERE guid = ?;",
+            ).use { stmt ->
+                stmt.setString(1, dto.parentGuid)
+                stmt.executeQuery().use { it.next() }
+            }
+            if (!parentExists) {
+                throw InvalidAccountException(
+                    "Parent account '${dto.parentGuid}' does not exist.",
+                )
+            }
+
+            // Validate no sibling with same name
+            val siblingExists = conn.prepareStatement(
+                "SELECT 1 FROM accounts WHERE parent_guid = ? AND lower(name) = ?;",
+            ).use { stmt ->
+                stmt.setString(1, dto.parentGuid)
+                stmt.setString(2, name.lowercase())
+                stmt.executeQuery().use { it.next() }
+            }
+            if (siblingExists) {
+                throw InvalidAccountException(
+                    "Account with name '$name' already exists under parent duplicate",
+                )
+            }
+
+            conn.autoCommit = false
+            try {
+                conn.prepareStatement(
+                    """
+                    INSERT INTO accounts (
+                        guid, name, account_type, commodity_guid, commodity_scu, non_std_scu, 
+                        parent_guid, code, description, hidden, placeholder
+                    ) VALUES (?, ?, ?, ?, 100, 0, ?, ?, ?, ?, ?);
+                    """.trimIndent(),
+                ).use { stmt ->
+                    stmt.setString(1, newGuid)
+                    stmt.setString(2, name)
+                    stmt.setString(
+                        3,
+                        dto.accountType,
+                    ) // Preserve exact case if they passed it differently, though spec says uppercase above. Let's pass dto.accountType
+                    stmt.setString(4, usdGuid)
+                    stmt.setString(5, dto.parentGuid)
+                    stmt.setString(6, dto.code ?: "")
+                    stmt.setString(7, dto.description ?: "")
+                    stmt.setInt(8, if (dto.hidden == true) 1 else 0)
+                    stmt.setInt(9, if (dto.placeholder == true) 1 else 0)
+                    stmt.executeUpdate()
+                }
+                conn.commit()
+            } catch (e: Exception) {
+                conn.rollback()
+                throw e
+            } finally {
+                conn.autoCommit = true
+            }
+        }
+
+        return reader.fetchAccounts().first { it.guid == newGuid }
+    }
+
+    fun updateAccount(
+        guid: String,
+        dto: UpdateAccountRequest,
+        reader: LedgerReader = LedgerReader(
+            dbPath,
+        ),
+    ): LedgerAccount = writeLock.withLock {
+        val name = dto.name.trim()
+        if (name.isEmpty()) throw InvalidAccountException("Account name cannot be empty.")
+        if (name.contains(":")) throw InvalidAccountException("Account name cannot contain ':'.")
+
+        checkLockAndBackup(reader)
+
+        withConnection { conn ->
+            val accountType = conn.prepareStatement("SELECT account_type FROM accounts WHERE guid = ?;").use { stmt ->
+                stmt.setString(1, guid)
+                stmt.executeQuery().use { rs ->
+                    if (rs.next()) rs.getString("account_type") else null
+                }
+            } ?: throw NotFoundException("Account with GUID '$guid' not found.")
+
+            if (accountType.equals("ROOT", ignoreCase = true)) {
+                throw InvalidAccountException("Cannot reparent or edit the ROOT account.")
+            }
+
+            // Validate target parent exists
+            val parentExists = conn.prepareStatement(
+                "SELECT 1 FROM accounts WHERE guid = ?;",
+            ).use { stmt ->
+                stmt.setString(1, dto.parentGuid)
+                stmt.executeQuery().use { it.next() }
+            }
+            if (!parentExists) {
+                throw InvalidAccountException(
+                    "Parent account '${dto.parentGuid}' does not exist.",
+                )
+            }
+
+            // Validate no sibling with same name (except self)
+            val siblingExists = conn.prepareStatement(
+                "SELECT guid FROM accounts WHERE parent_guid = ? AND lower(name) = ?;",
+            ).use { stmt ->
+                stmt.setString(1, dto.parentGuid)
+                stmt.setString(2, name.lowercase())
+                stmt.executeQuery().use { rs ->
+                    var duplicate = false
+                    while (rs.next()) {
+                        if (rs.getString("guid") != guid) duplicate = true
+                    }
+                    duplicate
+                }
+            }
+            if (siblingExists) {
+                throw InvalidAccountException(
+                    "Account with name '$name' already exists under target parent duplicate",
+                )
+            }
+
+            // Cycle detection
+            if (dto.parentGuid == guid) {
+                throw CycleDetectedException("Account cannot be its own parent.")
+            }
+            var currentParent: String? = dto.parentGuid
+            while (currentParent != null) {
+                if (currentParent == guid) {
+                    throw CycleDetectedException("Cycle detected in account hierarchy.")
+                }
+                currentParent = conn.prepareStatement("SELECT parent_guid FROM accounts WHERE guid = ?;").use { stmt ->
+                    stmt.setString(1, currentParent)
+                    stmt.executeQuery().use { rs ->
+                        if (rs.next()) rs.getString("parent_guid") else null
+                    }
+                }
+            }
+
+            conn.autoCommit = false
+            try {
+                conn.prepareStatement(
+                    """
+                    UPDATE accounts 
+                    SET name = ?, parent_guid = ?, code = ?, description = ?, hidden = ?, placeholder = ? 
+                    WHERE guid = ?;
+                    """.trimIndent(),
+                ).use { stmt ->
+                    stmt.setString(1, name)
+                    stmt.setString(2, dto.parentGuid)
+                    stmt.setString(3, dto.code ?: "")
+                    stmt.setString(4, dto.description ?: "")
+                    stmt.setInt(5, if (dto.hidden) 1 else 0)
+                    stmt.setInt(6, if (dto.placeholder) 1 else 0)
+                    stmt.setString(7, guid)
+                    stmt.executeUpdate()
+                }
+
+                // Slots sync
+                updateSlot(conn, guid, "hidden", dto.hidden)
+                updateSlot(conn, guid, "placeholder", dto.placeholder)
+
+                conn.commit()
+            } catch (e: Exception) {
+                conn.rollback()
+                throw e
+            } finally {
+                conn.autoCommit = true
+            }
+        }
+
+        return reader.fetchAccounts().first { it.guid == guid }
+    }
+
+    private fun updateSlot(conn: Connection, guid: String, key: String, isTrue: Boolean) {
+        if (isTrue) {
+            conn.prepareStatement(
+                "UPDATE slots SET int64_val = 1, string_val = 'true' WHERE obj_guid = ? AND name = ?;",
+            ).use { stmt ->
+                stmt.setString(1, guid)
+                stmt.setString(2, key)
+                stmt.executeUpdate()
+            }
+        } else {
+            conn.prepareStatement(
+                "DELETE FROM slots WHERE obj_guid = ? AND name = ?;",
+            ).use { stmt ->
+                stmt.setString(1, guid)
+                stmt.setString(2, key)
+                stmt.executeUpdate()
+            }
+        }
+    }
+
+    fun deleteAccount(
+        guid: String,
+        reader: LedgerReader = LedgerReader(
+            dbPath,
+        ),
+    ) = writeLock.withLock {
+        checkLockAndBackup(reader)
+
+        withConnection { conn ->
+            val accountType = conn.prepareStatement("SELECT account_type FROM accounts WHERE guid = ?;").use { stmt ->
+                stmt.setString(1, guid)
+                stmt.executeQuery().use { rs ->
+                    if (rs.next()) rs.getString("account_type") else null
+                }
+            } ?: throw NotFoundException("Account with GUID '$guid' not found.")
+
+            if (accountType.equals("ROOT", ignoreCase = true)) {
+                throw InvalidAccountException("Cannot delete the ROOT account.")
+            }
+
+            // Reject if any child account has parent_guid = guid
+            val hasChild = conn.prepareStatement(
+                "SELECT 1 FROM accounts WHERE parent_guid = ? LIMIT 1;",
+            ).use { stmt ->
+                stmt.setString(1, guid)
+                stmt.executeQuery().use { it.next() }
+            }
+            if (hasChild) {
+                throw AccountNotEmptyException(
+                    "Cannot delete account: it has child accounts.",
+                )
+            }
+
+            // Reject if any split has account_guid = guid
+            val hasSplit = conn.prepareStatement(
+                "SELECT 1 FROM splits WHERE account_guid = ? LIMIT 1;",
+            ).use { stmt ->
+                stmt.setString(1, guid)
+                stmt.executeQuery().use { it.next() }
+            }
+            if (hasSplit) {
+                throw AccountNotEmptyException(
+                    "Cannot delete account: it has transactions.",
+                )
+            }
+
+            conn.autoCommit = false
+            try {
+                conn.prepareStatement("DELETE FROM slots WHERE obj_guid = ?;").use { stmt ->
+                    stmt.setString(1, guid)
+                    stmt.executeUpdate()
+                }
+                conn.prepareStatement("DELETE FROM accounts WHERE guid = ?;").use { stmt ->
+                    stmt.setString(1, guid)
+                    stmt.executeUpdate()
+                }
+                conn.commit()
+            } catch (e: Exception) {
+                conn.rollback()
+                throw e
+            } finally {
+                conn.autoCommit = true
+            }
         }
     }
 

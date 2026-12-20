@@ -325,6 +325,15 @@ class DuplicateGuidConflictException(val guid: String) :
 class InvalidTransactionException(message: String) :
     LedgerException(message)
 
+class InvalidAccountException(message: String) :
+    LedgerException(message)
+
+class CycleDetectedException(message: String) :
+    LedgerException(message)
+
+class AccountNotEmptyException(message: String) :
+    LedgerException(message)
+
 class NotFoundException(message: String) :
     LedgerException(message)
 

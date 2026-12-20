@@ -167,6 +167,31 @@ fun Application.apiModule(
             call.respond(accounts)
         }
 
+        post("/api/accounts") {
+            val dto = call.receive<CreateAccountRequest>()
+            val account = writer.createAccount(dto, reader)
+            reportRegenerator.markFullRegen()
+            reportRegenerator.runNow()
+            call.respond(io.ktor.http.HttpStatusCode.Created, account.toDto())
+        }
+
+        put("/api/accounts/{guid}") {
+            val guid = call.parameters["guid"] ?: throw NotFoundException("Account GUID required")
+            val dto = call.receive<UpdateAccountRequest>()
+            val account = writer.updateAccount(guid, dto, reader)
+            reportRegenerator.markFullRegen()
+            reportRegenerator.runNow()
+            call.respond(io.ktor.http.HttpStatusCode.OK, account.toDto())
+        }
+
+        delete("/api/accounts/{guid}") {
+            val guid = call.parameters["guid"] ?: throw NotFoundException("Account GUID required")
+            writer.deleteAccount(guid, reader)
+            reportRegenerator.markFullRegen()
+            reportRegenerator.runNow()
+            call.respond(DeleteAccountResponse(deleted = true, guid = guid))
+        }
+
         get("/api/accounts/{guid}/balance") {
             val guid = call.parameters["guid"] ?: throw NotFoundException("Account GUID required")
             val recursive = call.request.queryParameters["recursive"]?.toBooleanStrictOrNull()

@@ -1,7 +1,12 @@
+@file:Suppress("ktlint:standard:max-line-length")
+
 package com.ramitsuri.gnucashreports.api
 
+import com.ramitsuri.gnucashreports.ledger.AccountNotEmptyException
+import com.ramitsuri.gnucashreports.ledger.CycleDetectedException
 import com.ramitsuri.gnucashreports.ledger.DatabaseLockedException
 import com.ramitsuri.gnucashreports.ledger.DuplicateGuidConflictException
+import com.ramitsuri.gnucashreports.ledger.InvalidAccountException
 import com.ramitsuri.gnucashreports.ledger.InvalidTransactionException
 import com.ramitsuri.gnucashreports.ledger.LedgerIntegrityFailedException
 import com.ramitsuri.gnucashreports.ledger.NotFoundException
@@ -52,6 +57,36 @@ fun StatusPagesConfig.configureApiStatusPages() {
             ErrorResponse(
                 error = "DUPLICATE_GUID",
                 message = cause.message ?: "Duplicate GUID conflict",
+            ),
+        )
+    }
+    exception<InvalidAccountException> { call, cause ->
+        val code = if (cause.message?.contains("duplicate", ignoreCase = true) == true) {
+            "DUPLICATE_ACCOUNT"
+        } else {
+            "INVALID_INPUT"
+        }
+        val statusCode = if (code == "DUPLICATE_ACCOUNT") HttpStatusCode.Conflict else HttpStatusCode.BadRequest
+        call.respond(
+            statusCode,
+            ErrorResponse(error = code, message = cause.message ?: "Invalid input"),
+        )
+    }
+    exception<CycleDetectedException> { call, cause ->
+        call.respond(
+            HttpStatusCode.BadRequest,
+            ErrorResponse(
+                error = "CYCLE_DETECTED",
+                message = cause.message ?: "Cycle detected in hierarchy",
+            ),
+        )
+    }
+    exception<AccountNotEmptyException> { call, cause ->
+        call.respond(
+            HttpStatusCode.Conflict,
+            ErrorResponse(
+                error = "ACCOUNT_NOT_EMPTY",
+                message = cause.message ?: "Account is not empty",
             ),
         )
     }
