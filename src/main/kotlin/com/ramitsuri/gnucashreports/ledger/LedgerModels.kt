@@ -181,3 +181,152 @@ data class MerchantMatchResult(
     val suggestedExpenseAccountGuid: String,
     val alternateDescriptions: List<String> = emptyList(),
 )
+
+data class SplitDraft(
+    val guid: String = generateGuid(),
+    val accountGuid: String,
+    val memo: String = "",
+    val action: String = "",
+    val reconcileState: String = "n",
+    val valueNum: Long,
+    val valueDenom: Long = 100L,
+    val quantityNum: Long = valueNum,
+    val quantityDenom: Long = 100L,
+) {
+    companion object {
+        fun generateGuid(): String = UUID.randomUUID().toString().replace("-", "").lowercase()
+    }
+}
+
+data class TransactionDraft(
+    val guid: String = generateGuid(),
+    val currencyGuid: String,
+    val num: String = "",
+    val postDate: String,
+    val enterDate: String = "",
+    val description: String,
+    val splits: List<SplitDraft> = emptyList(),
+) {
+    val isBalanced: Boolean
+        get() = splits.size >= 2 && splits.sumOf { it.valueNum } == 0L
+
+    val isValid: Boolean
+        get() = isBalanced && description.trim().isNotEmpty() && currencyGuid.trim().isNotEmpty()
+
+    companion object {
+        fun generateGuid(): String = UUID.randomUUID().toString().replace("-", "").lowercase()
+
+        fun createCreditCardTransaction(
+            postDate: String,
+            description: String,
+            cardAccountGuid: String,
+            expenseAccountGuid: String,
+            amountCents: Long,
+            currencyGuid: String,
+            commodityScu: Int = 100,
+        ): TransactionDraft {
+            val denom = commodityScu.toLong()
+            return TransactionDraft(
+                guid = generateGuid(),
+                currencyGuid = currencyGuid,
+                postDate = postDate,
+                description = description,
+                splits = listOf(
+                    SplitDraft(
+                        accountGuid = expenseAccountGuid,
+                        memo = "",
+                        valueNum = amountCents,
+                        valueDenom = denom,
+                    ),
+                    SplitDraft(
+                        accountGuid = cardAccountGuid,
+                        memo = "",
+                        valueNum = -amountCents,
+                        valueDenom = denom,
+                    ),
+                ),
+            )
+        }
+
+        fun createManualTransaction(
+            postDate: String,
+            description: String,
+            sourceAccountGuid: String,
+            destinationAccountGuid: String,
+            amountCents: Long,
+            currencyGuid: String,
+            commodityScu: Int = 100,
+        ): TransactionDraft {
+            val denom = commodityScu.toLong()
+            return TransactionDraft(
+                guid = generateGuid(),
+                currencyGuid = currencyGuid,
+                postDate = postDate,
+                description = description,
+                splits = listOf(
+                    SplitDraft(
+                        accountGuid = destinationAccountGuid,
+                        memo = "",
+                        valueNum = amountCents,
+                        valueDenom = denom,
+                    ),
+                    SplitDraft(
+                        accountGuid = sourceAccountGuid,
+                        memo = "",
+                        valueNum = -amountCents,
+                        valueDenom = denom,
+                    ),
+                ),
+            )
+        }
+
+        fun createInvestmentGainTransaction(
+            postDate: String,
+            description: String,
+            incomeAccountGuid: String,
+            gainsAccountGuid: String,
+            deltaCents: Long,
+            currencyGuid: String,
+            commodityScu: Int = 100,
+        ): TransactionDraft {
+            val denom = commodityScu.toLong()
+            return TransactionDraft(
+                guid = generateGuid(),
+                currencyGuid = currencyGuid,
+                postDate = postDate,
+                description = description,
+                splits = listOf(
+                    SplitDraft(
+                        accountGuid = incomeAccountGuid,
+                        memo = "",
+                        valueNum = -deltaCents,
+                        valueDenom = denom,
+                    ),
+                    SplitDraft(
+                        accountGuid = gainsAccountGuid,
+                        memo = "",
+                        valueNum = deltaCents,
+                        valueDenom = denom,
+                    ),
+                ),
+            )
+        }
+    }
+}
+
+sealed class LedgerException(message: String, cause: Throwable? = null) : Exception(message, cause)
+
+class DatabaseLockedException(val hostname: String, val pid: Long) :
+    LedgerException("Database is locked by process $pid on host $hostname")
+
+class DuplicateGuidConflictException(val guid: String) :
+    LedgerException("Transaction with GUID '$guid' already exists with conflicting data")
+
+class InvalidTransactionException(message: String) :
+    LedgerException(message)
+
+class NotFoundException(message: String) :
+    LedgerException(message)
+
+class LedgerIntegrityFailedException(message: String) :
+    LedgerException(message)

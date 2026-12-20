@@ -1,8 +1,10 @@
 package com.ramitsuri.gnucashreports.ledger
 
+import com.ramitsuri.gnucashreports.model.report.MonthYear
 import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
+import kotlinx.datetime.Month
 
 object DateNormalization {
     private val gnuCashDateFormatter: DateTimeFormatter =
@@ -53,6 +55,16 @@ object DateNormalization {
         }
 
         return trimmed
+    }
+
+    /**
+     * Extracts MonthYear from any input date string.
+     */
+    fun parseMonthYear(input: String): MonthYear {
+        val normalized = normalizeToGnuCashDate(input)
+        val year = normalized.substring(0, 4).toInt()
+        val monthInt = normalized.substring(5, 7).toInt()
+        return MonthYear(month = Month.of(monthInt), year = year)
     }
 
     /**
