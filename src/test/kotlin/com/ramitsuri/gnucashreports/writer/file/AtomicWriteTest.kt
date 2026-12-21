@@ -1,6 +1,8 @@
 package com.ramitsuri.gnucashreports.writer.file
 
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermission
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -38,6 +40,9 @@ class AtomicWriteTest {
         assertTrue(targetFile.exists())
         assertFalse(tmpFile.exists())
         assertEquals(content, targetFile.readText())
+        val perms = Files.getPosixFilePermissions(targetFile.toPath())
+        assertTrue(PosixFilePermission.GROUP_READ in perms)
+        assertTrue(PosixFilePermission.OTHERS_READ in perms)
     }
 
     @Test

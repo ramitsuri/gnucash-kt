@@ -211,7 +211,7 @@ if [ "${RUN_REGEN}" = true ]; then
     echo "==> Triggering full report regeneration"
     ssh "${DEPLOY_HOST}" "curl -fsS -X POST 'http://127.0.0.1:${DEPLOY_PORT}/api/reports/regenerate' -H 'Content-Type: application/json' -d '{\"fullRegen\": true}'; echo"
     echo "==> Verifying static nginx output (/info.json)"
-    ssh "${DEPLOY_HOST}" "curl -fsS 'http://127.0.0.1:${DEPLOY_PORT}/info.json'; echo"
+    ssh "${DEPLOY_HOST}" "curl -fsS 'http://127.0.0.1:${DEPLOY_PORT}/info.json' && echo"
 fi
 
 echo "==> Deploy complete."
