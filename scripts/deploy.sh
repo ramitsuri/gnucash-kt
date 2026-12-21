@@ -5,6 +5,16 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 ENV_FILE="${SCRIPT_DIR}/deploy.env"
 
+# Pre-scan --env so it overrides defaults before sourcing
+PREV=""
+for arg in "$@"; do
+    if [ "${PREV}" = "--env" ]; then
+        ENV_FILE="$arg"
+        break
+    fi
+    PREV="$arg"
+done
+
 if [ -f "${ENV_FILE}" ]; then
     # shellcheck disable=SC1090
     source "${ENV_FILE}"
@@ -13,6 +23,7 @@ fi
 DEPLOY_HOST="${DEPLOY_HOST:-}"
 DEPLOY_DIR="${DEPLOY_DIR:-gnucash-server}"
 DEPLOY_PORT="${DEPLOY_PORT:-8001}"
+DEPLOY_CONTAINER_NAME="${DEPLOY_CONTAINER_NAME:-gnu-cash-kt}"
 DEPLOY_LEDGER_NAME="${DEPLOY_LEDGER_NAME:-v1.0.gnucash}"
 DEPLOY_CONFIG_PATH="${DEPLOY_CONFIG_PATH:-${REPO_ROOT}/input/config.json}"
 
@@ -30,14 +41,16 @@ Builds the fat JAR, uploads docker files + app.jar to Ubuntu, restarts the
 container, and checks /api/health, /api/integrity, and report regeneration.
 Never overwrites the remote ledger file unless --swap-ledger is passed.
 
-Configuration (put defaults in scripts/deploy.env):
-  DEPLOY_HOST          SSH target, e.g. ramit@ubuntu-host (required)
-  DEPLOY_DIR           Remote directory (default: gnucash-server)
-  DEPLOY_PORT          Published HTTP port on Ubuntu (default: 8001)
-  DEPLOY_LEDGER_NAME   Ledger filename inside remote input/ (default: v1.0.gnucash)
-  DEPLOY_CONFIG_PATH   Local config.json path (default: input/config.json)
+Configuration (put defaults in scripts/deploy.env or pass --env FILE):
+  DEPLOY_HOST            SSH target, e.g. ramit@ubuntu-host (required)
+  DEPLOY_DIR             Remote directory (default: gnucash-server)
+  DEPLOY_PORT            Published HTTP port on Ubuntu (default: 8001)
+  DEPLOY_CONTAINER_NAME  Docker container name (default: gnu-cash-kt)
+  DEPLOY_LEDGER_NAME     Ledger filename inside remote input/ (default: v1.0.gnucash)
+  DEPLOY_CONFIG_PATH     Local config.json path (default: input/config.json)
 
 Options:
+  --env FILE             Load config from FILE instead of scripts/deploy.env
   --skip-build           Reuse existing build/libs/GnuCashReports-*-all.jar
   --sync-config          Overwrite remote input/config.json with DEPLOY_CONFIG_PATH
   --swap-ledger PATH     Back up existing remote ledger, copy PATH to remote
@@ -50,6 +63,13 @@ EOF
 
 while [ $# -gt 0 ]; do
     case "$1" in
+        --env)
+            if [ $# -lt 2 ]; then
+                echo "Error: --env requires a file path." >&2
+                exit 1
+            fi
+            shift 2
+            ;;
         --skip-build)
             SKIP_BUILD=true
             shift
@@ -167,6 +187,9 @@ else
         exit 1
     fi
 fi
+
+echo "==> Writing remote docker-compose .env (port=${DEPLOY_PORT}, container=${DEPLOY_CONTAINER_NAME})"
+ssh "${DEPLOY_HOST}" "printf 'CONTAINER_NAME=%s\nHOST_PORT=%s\n' '${DEPLOY_CONTAINER_NAME}' '${DEPLOY_PORT}' > '${DEPLOY_DIR}/.env'"
 
 echo "==> Starting container (rebuilding only changed layers)"
 ssh "${DEPLOY_HOST}" "cd '${DEPLOY_DIR}' && docker compose up --build -d"

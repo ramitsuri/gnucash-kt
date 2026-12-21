@@ -52,5 +52,6 @@ bin/
 /input/*.gnucash
 /output/*
 /scripts/deploy.env
+/scripts/deploy-test.env
 
 /src/test/kotlin/com/ramitsuri/gnucashreports/utils/ConfigGenerator.kt
