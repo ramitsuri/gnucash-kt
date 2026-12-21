@@ -1,7 +1,10 @@
 package com.ramitsuri.gnucashreports.model.report
 
 import com.ramitsuri.gnucashreports.model.AccountType
+import com.ramitsuri.gnucashreports.model.ClientConfig
+import com.ramitsuri.gnucashreports.utils.BigDecimalSerializer
 import com.ramitsuri.gnucashreports.utils.isParentOfOrSelf
+import java.math.BigDecimal
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -33,6 +36,9 @@ data class Config(
 
     @SerialName("account_balances")
     val accountBalances: List<AccountBalance>,
+
+    @SerialName("client_config")
+    val clientConfig: ClientConfig = ClientConfig(),
 ) {
     @Serializable
     sealed interface Report {
@@ -145,6 +151,10 @@ data class Config(
 
         @SerialName("balance")
         val balanceType: BalanceType,
+
+        @Serializable(with = BigDecimalSerializer::class)
+        @SerialName("annual_target")
+        val annualTarget: BigDecimal? = null,
     ) {
 
         enum class BalanceType {

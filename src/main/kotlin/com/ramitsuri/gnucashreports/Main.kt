@@ -12,7 +12,9 @@ import com.ramitsuri.gnucashreports.model.report.MonthYear
 import com.ramitsuri.gnucashreports.model.report.TransactionsByMonthYear
 import com.ramitsuri.gnucashreports.utils.CumulativeDeterminer
 import com.ramitsuri.gnucashreports.utils.minus
+import com.ramitsuri.gnucashreports.writer.ClientConfigWriter
 import com.ramitsuri.gnucashreports.writer.TransactionsWriter
+import com.ramitsuri.gnucashreports.writer.file.FileClientConfigWriter
 import com.ramitsuri.gnucashreports.writer.file.FileCurrentBalancesWriter
 import com.ramitsuri.gnucashreports.writer.file.FileInfoWriter
 import com.ramitsuri.gnucashreports.writer.file.FileReportWriter
@@ -97,6 +99,10 @@ fun generateReports(config: Config, sinceOverride: MonthYear? = null, fullRegen:
                 json = json,
             ),
         ),
+        clientConfigWriter = FileClientConfigWriter(
+            basePath = "output",
+            json = json,
+        ),
         cumulativeDeterminer = cumulativeDeterminer,
     )
 }
@@ -107,7 +113,7 @@ private fun getJson() = Json {
 }
 
 @Suppress("ReplaceGetOrSet")
-private fun run(
+internal fun run(
     config: Config,
     extractSince: MonthYear,
     outputSince: MonthYear,
@@ -118,6 +124,7 @@ private fun run(
     savingsRateReportGenerator: SavingsRateReportGenerator,
     currentBalancesGenerator: CurrentBalancesGenerator,
     infoGenerator: InfoGenerator,
+    clientConfigWriter: ClientConfigWriter,
     cumulativeDeterminer: CumulativeDeterminer,
 ) {
     SqliteExtractor()
@@ -276,6 +283,7 @@ private fun run(
             )
         }
     infoGenerator.generate(config.file)
+    clientConfigWriter.write(config.clientConfig)
 }
 
 private fun getStartingMonthYear(

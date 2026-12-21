@@ -145,6 +145,7 @@ class CurrentBalancesGenerator(
                     name = accountBalanceConfig.displayName,
                     balance = balance,
                     groupName = accountBalanceConfig.groupName,
+                    annualTarget = accountBalanceConfig.annualTarget,
                 )
             }
     }
