@@ -191,8 +191,8 @@ fi
 echo "==> Writing remote docker-compose .env (port=${DEPLOY_PORT}, container=${DEPLOY_CONTAINER_NAME})"
 ssh "${DEPLOY_HOST}" "printf 'CONTAINER_NAME=%s\nHOST_PORT=%s\n' '${DEPLOY_CONTAINER_NAME}' '${DEPLOY_PORT}' > '${DEPLOY_DIR}/.env'"
 
-echo "==> Starting container (rebuilding only changed layers)"
-ssh "${DEPLOY_HOST}" "cd '${DEPLOY_DIR}' && docker compose up --build -d"
+echo "==> Starting container (rebuilding changed layers and recreating so new app.jar is mounted)"
+ssh "${DEPLOY_HOST}" "cd '${DEPLOY_DIR}' && docker compose up --build -d --force-recreate"
 
 echo "==> Waiting for http://127.0.0.1:${DEPLOY_PORT}/api/health"
 if ! ssh "${DEPLOY_HOST}" "for i in \$(seq 1 30); do curl -fsS 'http://127.0.0.1:${DEPLOY_PORT}/api/health' >/dev/null 2>&1 && exit 0; sleep 1; done; exit 1"; then
