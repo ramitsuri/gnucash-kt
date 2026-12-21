@@ -306,7 +306,15 @@ class ApiServerTest {
 
         val response = client.get("/api/accounts")
         assertEquals(HttpStatusCode.OK, response.status)
-        val accounts = json.decodeFromString<List<LedgerAccountDto>>(response.bodyAsText())
+        val rawAccountsJson = response.bodyAsText()
+        // Swift JSONDecoder requires default-valued keys to be present on the wire.
+        assertTrue(rawAccountsJson.contains("\"code\":"))
+        assertTrue(rawAccountsJson.contains("\"description\":"))
+        assertTrue(rawAccountsJson.contains("\"placeholder\":"))
+        assertTrue(rawAccountsJson.contains("\"hidden\":"))
+        assertTrue(rawAccountsJson.contains("\"commodityScu\":"))
+        assertTrue(rawAccountsJson.contains("\"isSelectable\":"))
+        val accounts = json.decodeFromString<List<LedgerAccountDto>>(rawAccountsJson)
         assertTrue(accounts.isNotEmpty())
 
         val checkingAcc = accounts.find { it.guid == checkingAccountGuid }
