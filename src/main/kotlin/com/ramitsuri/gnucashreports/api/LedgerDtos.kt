@@ -1,11 +1,16 @@
 package com.ramitsuri.gnucashreports.api
 
+import com.ramitsuri.gnucashreports.intake.AccountMatcherConfig
+import com.ramitsuri.gnucashreports.intake.LedgerDuplicateMatchDto
+import com.ramitsuri.gnucashreports.intake.RelatedCandidateDto
+import com.ramitsuri.gnucashreports.intake.StoredCandidate
 import com.ramitsuri.gnucashreports.ledger.AccountBalanceSummary
 import com.ramitsuri.gnucashreports.ledger.AccountTransactionRecord
 import com.ramitsuri.gnucashreports.ledger.HistoricalDescriptionItem
 import com.ramitsuri.gnucashreports.ledger.HistoryIndex
 import com.ramitsuri.gnucashreports.ledger.LedgerAccount
 import com.ramitsuri.gnucashreports.ledger.LedgerIntegrityReport
+import com.ramitsuri.gnucashreports.ledger.LedgerReader
 import com.ramitsuri.gnucashreports.ledger.LedgerSplit
 import com.ramitsuri.gnucashreports.ledger.LockState
 import com.ramitsuri.gnucashreports.ledger.MerchantHistoryItem
@@ -321,3 +326,216 @@ data class DeleteAccountResponse(
     val deleted: Boolean,
     val guid: String,
 )
+
+@Serializable
+data class InboxSummaryResponse(
+    val enabled: Boolean,
+    val pendingCount: Int,
+    val needsAttentionCount: Int,
+    val unreviewedCount: Int,
+    val approvedCount: Int,
+    val dismissedCount: Int,
+    val lastSyncAt: String? = null,
+    val lastSyncError: String? = null,
+    val isSyncing: Boolean = false,
+    val pollIntervalSeconds: Long = 900,
+)
+
+@Serializable
+data class CandidateSummaryDto(
+    val id: Long,
+    val gmailAccount: String,
+    val relayDocId: String,
+    val sender: String,
+    val recipient: String? = null,
+    val subject: String,
+    val receivedAt: String,
+    val ingestedAt: String,
+    val status: String,
+    val parseConfidence: String? = null,
+    val parserId: String? = null,
+    val parseError: String? = null,
+    val txKind: String? = null,
+    val matchedAccountGuid: String? = null,
+    val matchedAccountName: String? = null,
+    val matchedAccountMatcherId: String? = null,
+    val amountCents: Long? = null,
+    val postDate: String? = null,
+    val rawMerchant: String? = null,
+    val suggestedDescription: String? = null,
+    val suggestedSourceAccountGuid: String? = null,
+    val suggestedDestinationAccountGuid: String? = null,
+    val alternateSuggestionsJson: String? = null,
+    val pendingLedgerTxGuid: String? = null,
+    val ledgerTxGuid: String? = null,
+    val dismissReason: String? = null,
+    val reviewedAt: String? = null,
+    val duplicateMatches: List<LedgerDuplicateMatchDto> = emptyList(),
+    val relatedCandidates: List<RelatedCandidateDto> = emptyList(),
+)
+
+@Serializable
+data class CandidateDetailDto(
+    val id: Long,
+    val gmailAccount: String,
+    val gmailMessageId: String,
+    val gmailThreadId: String? = null,
+    val relayDocId: String,
+    val sender: String,
+    val recipient: String? = null,
+    val subject: String,
+    val receivedAt: String,
+    val ingestedAt: String,
+    val rawPlainBody: String,
+    val rawHtmlBody: String,
+    val bodyTruncated: Boolean,
+    val status: String,
+    val parseConfidence: String? = null,
+    val parserId: String? = null,
+    val parseError: String? = null,
+    val txKind: String? = null,
+    val matchedAccountGuid: String? = null,
+    val matchedAccountName: String? = null,
+    val matchedAccountMatcherId: String? = null,
+    val amountCents: Long? = null,
+    val postDate: String? = null,
+    val rawMerchant: String? = null,
+    val suggestedDescription: String? = null,
+    val suggestedSourceAccountGuid: String? = null,
+    val suggestedDestinationAccountGuid: String? = null,
+    val alternateSuggestionsJson: String? = null,
+    val pendingLedgerTxGuid: String? = null,
+    val ledgerTxGuid: String? = null,
+    val dismissReason: String? = null,
+    val reviewedAt: String? = null,
+    val duplicateMatches: List<LedgerDuplicateMatchDto> = emptyList(),
+    val relatedCandidates: List<RelatedCandidateDto> = emptyList(),
+)
+
+@Serializable
+data class InboxCandidatesResponse(
+    val totalCount: Int,
+    val items: List<CandidateSummaryDto>,
+)
+
+@Serializable
+data class InboxSyncResultDto(
+    val fetched: Int,
+    val inserted: Int,
+    val duplicatesSkipped: Int,
+    val parseFailed: Int,
+    val deletedFromRelay: Int,
+    val errorMessage: String? = null,
+)
+
+@Serializable
+data class InboxApproveRequest(
+    val transaction: TransactionDraftDto,
+    val dismissCandidateIds: List<Long> = emptyList(),
+)
+
+@Serializable
+data class InboxApproveResponse(
+    val candidate: CandidateDetailDto,
+    val ledgerTxGuid: String,
+    val dismissedCandidateIds: List<Long> = emptyList(),
+)
+
+@Serializable
+data class InboxDismissRequest(
+    val reason: String? = "manual",
+)
+
+fun StoredCandidate.toSummaryDto(
+    matchedAccountName: String? = null,
+    duplicateMatches: List<LedgerDuplicateMatchDto> = emptyList(),
+    relatedCandidates: List<RelatedCandidateDto> = emptyList(),
+): CandidateSummaryDto = CandidateSummaryDto(
+    id = id,
+    gmailAccount = gmailAccount,
+    relayDocId = relayDocId,
+    sender = sender,
+    recipient = recipient,
+    subject = subject,
+    receivedAt = receivedAt,
+    ingestedAt = ingestedAt,
+    status = status.value,
+    parseConfidence = parseConfidence?.value,
+    parserId = parserId,
+    parseError = parseError,
+    txKind = txKind?.value,
+    matchedAccountGuid = matchedAccountGuid,
+    matchedAccountName = matchedAccountName ?: matchedAccountGuid,
+    matchedAccountMatcherId = matchedAccountMatcherId,
+    amountCents = amountCents,
+    postDate = postDate,
+    rawMerchant = rawMerchant,
+    suggestedDescription = suggestedDescription,
+    suggestedSourceAccountGuid = suggestedSourceAccountGuid,
+    suggestedDestinationAccountGuid = suggestedDestinationAccountGuid,
+    alternateSuggestionsJson = alternateSuggestionsJson,
+    pendingLedgerTxGuid = pendingLedgerTxGuid,
+    ledgerTxGuid = ledgerTxGuid,
+    dismissReason = dismissReason?.value,
+    reviewedAt = reviewedAt,
+    duplicateMatches = duplicateMatches,
+    relatedCandidates = relatedCandidates,
+)
+
+fun StoredCandidate.toDetailDto(
+    matchedAccountName: String? = null,
+    duplicateMatches: List<LedgerDuplicateMatchDto> = emptyList(),
+    relatedCandidates: List<RelatedCandidateDto> = emptyList(),
+): CandidateDetailDto = CandidateDetailDto(
+    id = id,
+    gmailAccount = gmailAccount,
+    gmailMessageId = gmailMessageId,
+    gmailThreadId = gmailThreadId,
+    relayDocId = relayDocId,
+    sender = sender,
+    recipient = recipient,
+    subject = subject,
+    receivedAt = receivedAt,
+    ingestedAt = ingestedAt,
+    rawPlainBody = rawPlainBody,
+    rawHtmlBody = rawHtmlBody,
+    bodyTruncated = bodyTruncated,
+    status = status.value,
+    parseConfidence = parseConfidence?.value,
+    parserId = parserId,
+    parseError = parseError,
+    txKind = txKind?.value,
+    matchedAccountGuid = matchedAccountGuid,
+    matchedAccountName = matchedAccountName ?: matchedAccountGuid,
+    matchedAccountMatcherId = matchedAccountMatcherId,
+    amountCents = amountCents,
+    postDate = postDate,
+    rawMerchant = rawMerchant,
+    suggestedDescription = suggestedDescription,
+    suggestedSourceAccountGuid = suggestedSourceAccountGuid,
+    suggestedDestinationAccountGuid = suggestedDestinationAccountGuid,
+    alternateSuggestionsJson = alternateSuggestionsJson,
+    pendingLedgerTxGuid = pendingLedgerTxGuid,
+    ledgerTxGuid = ledgerTxGuid,
+    dismissReason = dismissReason?.value,
+    reviewedAt = reviewedAt,
+    duplicateMatches = duplicateMatches,
+    relatedCandidates = relatedCandidates,
+)
+
+fun resolveAccountName(
+    accountGuid: String?,
+    matcherConfigs: List<AccountMatcherConfig>,
+    reader: LedgerReader,
+): String? {
+    if (accountGuid.isNullOrBlank()) return null
+    val matcher = matcherConfigs.find { it.ledgerAccountGuid == accountGuid }
+    if (matcher != null) return matcher.displayName
+    return try {
+        val accounts = reader.fetchAccounts()
+        val match = accounts.find { it.guid == accountGuid }
+        match?.displayName?.ifBlank { match.name } ?: accountGuid
+    } catch (_: Exception) {
+        accountGuid
+    }
+}

@@ -484,6 +484,195 @@ class LedgerReader(val dbPath: String) {
         return AccountTreeBuilder.resolvePaths(flatNodes)
     }
 
+    fun transactionExists(guid: String): Boolean = withConnection { conn ->
+        conn.prepareStatement("SELECT 1 FROM transactions WHERE guid = ? LIMIT 1;").use { stmt ->
+            stmt.setString(1, guid)
+            stmt.executeQuery().use { rs ->
+                rs.next()
+            }
+        }
+    }
+
+    fun fetchFuzzyDuplicates(
+        postDateYYYYMMDD: String,
+        amountCents: Long,
+        windowDays: Int = 3,
+    ): List<AccountTransactionRecord> = withConnection { conn ->
+        val digits = postDateYYYYMMDD.replace("-", "").trim()
+        if (amountCents <= 0 || digits.length < 8) return@withConnection emptyList()
+        val yyyymmdd = digits.substring(0, 8)
+
+        val (startDateStr, endDateStr) = try {
+            val date = java.time.LocalDate.parse(
+                yyyymmdd,
+                java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd"),
+            )
+            val start = date.minusDays(
+                windowDays.toLong(),
+            ).format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd"))
+            val end = date.plusDays(
+                windowDays.toLong(),
+            ).format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd"))
+            Pair(start, end)
+        } catch (_: Exception) {
+            return@withConnection emptyList()
+        }
+
+        val txGuidsSql = """
+            SELECT DISTINCT t.guid
+            FROM transactions t
+            JOIN splits s ON s.tx_guid = t.guid
+            WHERE SUBSTR(REPLACE(t.post_date, '-', ''), 1, 8) >= ?
+              AND SUBSTR(REPLACE(t.post_date, '-', ''), 1, 8) <= ?
+              AND ABS(s.value_num) = ?;
+        """.trimIndent()
+
+        val txGuids = ArrayList<String>()
+        conn.prepareStatement(txGuidsSql).use { stmt ->
+            stmt.setString(1, startDateStr)
+            stmt.setString(2, endDateStr)
+            stmt.setLong(3, amountCents)
+            stmt.executeQuery().use { rs ->
+                while (rs.next()) {
+                    rs.getString(1)?.let { txGuids.add(it) }
+                }
+            }
+        }
+
+        if (txGuids.isEmpty()) return@withConnection emptyList()
+
+        val accountsMap = fetchAccountsInternal(conn).associateBy { it.guid }
+
+        val txRows = ArrayList<TxRow>()
+        val splitRecords = ArrayList<LedgerSplit>()
+        for (chunk in txGuids.chunked(500)) {
+            val placeholders = chunk.joinToString(", ") { "?" }
+            val querySql = """
+                SELECT t.guid AS tx_guid, t.post_date, t.enter_date, t.num, t.description,
+                       SUM(s.value_num) AS net_amount,
+                       CASE 
+                           WHEN SUM(CASE WHEN s.reconcile_state = 'n' THEN 1 ELSE 0 END) > 0 THEN 'n'
+                           WHEN SUM(CASE WHEN s.reconcile_state = 'c' THEN 1 ELSE 0 END) > 0 THEN 'c'
+                           WHEN SUM(CASE WHEN s.reconcile_state = 'y' THEN 1 ELSE 0 END) > 0 THEN 'y'
+                           ELSE MIN(s.reconcile_state)
+                       END AS reconcile_state
+                FROM transactions t
+                JOIN splits s ON s.tx_guid = t.guid
+                WHERE t.guid IN ($placeholders)
+                GROUP BY t.guid, t.post_date, t.enter_date, t.num, t.description;
+            """.trimIndent()
+
+            conn.prepareStatement(querySql).use { stmt ->
+                chunk.forEachIndexed { idx, guid ->
+                    stmt.setString(idx + 1, guid)
+                }
+                stmt.executeQuery().use { rs ->
+                    while (rs.next()) {
+                        txRows.add(
+                            TxRow(
+                                txGuid = rs.getString("tx_guid") ?: "",
+                                postDate = rs.getString("post_date") ?: "",
+                                enterDate = rs.getString("enter_date") ?: "",
+                                num = rs.getString("num") ?: "",
+                                description = rs.getString("description") ?: "",
+                                netAmount = rs.getLong("net_amount"),
+                                reconcileState = rs.getString("reconcile_state") ?: "n",
+                                runningBalance = 0L,
+                            ),
+                        )
+                    }
+                }
+            }
+
+            val splitsSql = """
+                SELECT guid, tx_guid, account_guid, memo, action, reconcile_state, 
+                       value_num, value_denom, quantity_num, quantity_denom
+                FROM splits
+                WHERE tx_guid IN ($placeholders);
+            """.trimIndent()
+
+            conn.prepareStatement(splitsSql).use { stmt ->
+                chunk.forEachIndexed { idx, guid ->
+                    stmt.setString(idx + 1, guid)
+                }
+                stmt.executeQuery().use { rs ->
+                    while (rs.next()) {
+                        val sGuid = rs.getString("guid") ?: ""
+                        val sTxGuid = rs.getString("tx_guid") ?: ""
+                        val sAcctGuid = rs.getString("account_guid") ?: ""
+                        val sMemo = rs.getString("memo") ?: ""
+                        val sAction = rs.getString("action") ?: ""
+                        val sRecState = rs.getString("reconcile_state") ?: "n"
+                        val sValNum = rs.getLong("value_num")
+                        val sValDenom = rs.getLong("value_denom").let { if (it > 0) it else 100L }
+                        val sQtyNumVal = rs.getLong("quantity_num")
+                        val sQtyNum = if (rs.wasNull()) sValNum else sQtyNumVal
+                        val sQtyDenom = rs.getLong(
+                            "quantity_denom",
+                        ).let { if (it > 0) it else 100L }
+
+                        val matchedAcct = accountsMap[sAcctGuid]
+                        val acctName = matchedAcct?.name ?: ""
+                        val acctPath = matchedAcct?.fullPath ?: acctName
+
+                        splitRecords.add(
+                            LedgerSplit(
+                                guid = sGuid,
+                                txGuid = sTxGuid,
+                                accountGuid = sAcctGuid,
+                                accountName = acctName,
+                                accountFullPath = acctPath,
+                                memo = sMemo,
+                                action = sAction,
+                                reconcileState = sRecState,
+                                valueNum = sValNum,
+                                valueDenom = sValDenom,
+                                quantityNum = sQtyNum,
+                                quantityDenom = sQtyDenom,
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+
+        if (txRows.isEmpty()) return@withConnection emptyList()
+
+        val splitsByTx = splitRecords.groupBy { it.txGuid }
+
+        txRows.map { row ->
+            val txSplits = splitsByTx[row.txGuid] ?: emptyList()
+            val isMultiSplit = txSplits.size > 2
+
+            val transferAccountDisplay = when {
+                txSplits.size == 2 -> {
+                    val first = txSplits.firstOrNull()
+                    first?.accountFullPath?.ifEmpty { first.accountName } ?: ""
+                }
+                txSplits.size > 2 -> "⊞ [${txSplits.size} Splits]"
+                txSplits.size == 1 -> {
+                    val single = txSplits[0]
+                    single.accountFullPath.ifEmpty { single.accountName }
+                }
+                else -> ""
+            }
+
+            AccountTransactionRecord(
+                txGuid = row.txGuid,
+                postDate = row.postDate,
+                enterDate = row.enterDate,
+                num = row.num,
+                description = row.description,
+                netAmount = row.netAmount,
+                runningBalance = row.runningBalance,
+                reconcileState = row.reconcileState,
+                splits = txSplits,
+                isMultiSplit = isMultiSplit,
+                transferAccountDisplay = transferAccountDisplay,
+            )
+        }
+    }
+
     fun findDuplicates(cardAccountGuid: String, amountCents: Long, dateYYYYMMDD: String): Int =
         withConnection { conn ->
             HistoricalIndexBuilder.findDuplicates(conn, cardAccountGuid, amountCents, dateYYYYMMDD)

@@ -76,7 +76,10 @@ class DuplicateAndTransferDetector {
             )
         }
 
-        return results.sortedByDescending { it.matchKind == "exact_account" }
+        return results.sortedWith(
+            compareByDescending<LedgerDuplicateMatchDto> { it.matchKind == "exact_account" }
+                .thenBy { calculateDateDeltaDays(candPostDate, it.postDate) },
+        )
     }
 
     fun findRelatedCandidates(
@@ -168,6 +171,18 @@ class DuplicateAndTransferDetector {
             Pair(start, end)
         } catch (_: Exception) {
             null
+        }
+    }
+
+    private fun calculateDateDeltaDays(candPostDate: String, matchPostDate: String): Long {
+        val candClean = candPostDate.replace("-", "").take(8)
+        val matchClean = matchPostDate.replace("-", "").take(8)
+        return try {
+            val d1 = LocalDate.parse(candClean, DateTimeFormatter.ofPattern("yyyyMMdd"))
+            val d2 = LocalDate.parse(matchClean, DateTimeFormatter.ofPattern("yyyyMMdd"))
+            abs(java.time.temporal.ChronoUnit.DAYS.between(d1, d2))
+        } catch (_: Exception) {
+            Long.MAX_VALUE
         }
     }
 }

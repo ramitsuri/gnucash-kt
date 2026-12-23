@@ -1,7 +1,31 @@
+@file:Suppress("ktlint:standard:max-line-length")
+
 package com.ramitsuri.gnucashreports.api
 
+import com.ramitsuri.gnucashreports.intake.CandidateStatus
+import com.ramitsuri.gnucashreports.intake.DismissReason
+import com.ramitsuri.gnucashreports.intake.DuplicateAndTransferDetector
+import com.ramitsuri.gnucashreports.intake.EmailIntakeConfig
+import com.ramitsuri.gnucashreports.intake.EmailIntakeConfigLoader
+import com.ramitsuri.gnucashreports.intake.EmailIntakeService
+import com.ramitsuri.gnucashreports.intake.EmailParserPipeline
+import com.ramitsuri.gnucashreports.intake.GoogleServiceAccountTokenProvider
+import com.ramitsuri.gnucashreports.intake.HttpFirestoreRelayClient
+import com.ramitsuri.gnucashreports.intake.IntakeDisabledException
+import com.ramitsuri.gnucashreports.intake.IntakePoller
+import com.ramitsuri.gnucashreports.intake.IntakeTrigger
+import com.ramitsuri.gnucashreports.intake.InvalidCandidateStateException
+import com.ramitsuri.gnucashreports.intake.ParseConfidence
+import com.ramitsuri.gnucashreports.intake.StagingInboxStore
+import com.ramitsuri.gnucashreports.intake.StatusCounts
+import com.ramitsuri.gnucashreports.intake.StatusFilter
+import com.ramitsuri.gnucashreports.intake.toRawEmail
 import com.ramitsuri.gnucashreports.ledger.BackupManager
+import com.ramitsuri.gnucashreports.ledger.DatabaseLockedException
 import com.ramitsuri.gnucashreports.ledger.DateNormalization
+import com.ramitsuri.gnucashreports.ledger.DuplicateGuidConflictException
+import com.ramitsuri.gnucashreports.ledger.InvalidAccountException
+import com.ramitsuri.gnucashreports.ledger.InvalidTransactionException
 import com.ramitsuri.gnucashreports.ledger.LedgerReader
 import com.ramitsuri.gnucashreports.ledger.LedgerWriter
 import com.ramitsuri.gnucashreports.ledger.NotFoundException
@@ -25,11 +49,30 @@ import io.ktor.server.routing.post
 import io.ktor.server.routing.put
 import io.ktor.server.routing.routing
 import java.io.File
+import java.time.Instant
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
+
+fun recoverStuckApproving(store: StagingInboxStore, reader: LedgerReader) {
+    val stuckCandidates = store.listStuckApproving()
+    val now = Instant.now().toString()
+    for (candidate in stuckCandidates) {
+        val guid = candidate.pendingLedgerTxGuid ?: continue
+        if (reader.transactionExists(guid)) {
+            store.markApproved(candidate.id, guid, now, emptyList())
+        } else {
+            val targetStatus = if (candidate.amountCents != null && candidate.postDate != null && candidate.txKind != null && candidate.parseConfidence != ParseConfidence.FAILED) {
+                CandidateStatus.PENDING
+            } else {
+                CandidateStatus.NEEDS_ATTENTION
+            }
+            store.revertApproving(candidate.id, targetStatus, clearPendingGuid = true)
+        }
+    }
+}
 
 fun startServer(
     host: String = System.getenv("SERVER_HOST") ?: "127.0.0.1",
@@ -49,6 +92,33 @@ fun startServer(
         },
     )
 
+    val intakeConfigPath = System.getenv("EMAIL_INTAKE_CONFIG_PATH") ?: "input/email_intake.json"
+    val intakeConfig = EmailIntakeConfigLoader.load(intakeConfigPath)
+    val intakeStore = StagingInboxStore(intakeConfig.inboxDbPath)
+
+    val intakeService = if (intakeConfig.enabled) {
+        val tokenProvider =
+            GoogleServiceAccountTokenProvider(intakeConfig.firebase.serviceAccountKeyPath)
+        val relayClient = HttpFirestoreRelayClient(
+            config = intakeConfig.firebase,
+            tokenProvider = tokenProvider,
+        )
+        EmailIntakeService(
+            config = intakeConfig,
+            store = intakeStore,
+            relayClient = relayClient,
+            historyIndexSupplier = { reader.loadHistoryIndex() },
+        )
+    } else {
+        null
+    }
+
+    recoverStuckApproving(intakeStore, reader)
+    if (intakeConfig.enabled && intakeService != null) {
+        val poller = IntakePoller(intakeService)
+        poller.start(scope)
+    }
+
     val integrity = reader.verifyLedgerIntegrity()
     println(
         "Ledger integrity on startup: healthy=${integrity.isHealthy}, " +
@@ -58,7 +128,15 @@ fun startServer(
     )
 
     embeddedServer(CIO, host = host, port = port) {
-        apiModule(config, reader, writer, reportRegenerator)
+        apiModule(
+            config = config,
+            reader = reader,
+            writer = writer,
+            reportRegenerator = reportRegenerator,
+            intakeService = intakeService,
+            intakeStore = intakeStore,
+            intakeConfig = intakeConfig,
+        )
     }.start(wait = true)
 }
 
@@ -67,7 +145,14 @@ fun Application.apiModule(
     reader: LedgerReader,
     writer: LedgerWriter,
     reportRegenerator: ReportRegenerator,
+    intakeService: EmailIntakeService? = null,
+    intakeStore: StagingInboxStore? = null,
+    intakeConfig: EmailIntakeConfig? = null,
 ) {
+    val effectiveStore = intakeStore ?: intakeService?.store
+    val effectiveConfig = intakeConfig ?: intakeService?.config
+    val detector = DuplicateAndTransferDetector()
+
     install(ContentNegotiation) {
         json(
             Json {
@@ -411,6 +496,356 @@ fun Application.apiModule(
         get("/api/history/index") {
             val index = reader.loadHistoryIndex()
             call.respond(index.toResponse())
+        }
+
+        // Staging Inbox API Endpoints
+        get("/api/inbox/summary") {
+            val enabled = effectiveConfig?.enabled ?: false
+            val pollIntervalSeconds = effectiveConfig?.pollIntervalSeconds ?: 900L
+            val counts = effectiveStore?.countsByStatus() ?: StatusCounts(0, 0, 0, 0, 0, 0)
+            val latestRun = effectiveStore?.latestIntakeRun()
+            val lastSyncAt = intakeService?.lastSyncAt ?: latestRun?.finishedAt
+            val lastSyncError = intakeService?.lastSyncError ?: latestRun?.errorMessage
+            val isSyncing = intakeService?.isSyncing ?: false
+
+            call.respond(
+                InboxSummaryResponse(
+                    enabled = enabled,
+                    pendingCount = counts.pending,
+                    needsAttentionCount = counts.needsAttention,
+                    unreviewedCount = counts.pending + counts.needsAttention,
+                    approvedCount = counts.approved,
+                    dismissedCount = counts.dismissed,
+                    lastSyncAt = lastSyncAt,
+                    lastSyncError = lastSyncError,
+                    isSyncing = isSyncing,
+                    pollIntervalSeconds = pollIntervalSeconds,
+                ),
+            )
+        }
+
+        get("/api/inbox") {
+            val store = effectiveStore ?: throw NotFoundException("Inbox database not configured")
+            val statusParam = call.request.queryParameters["status"] ?: "unreviewed"
+            val limit = (call.request.queryParameters["limit"]?.toIntOrNull() ?: 50).coerceAtLeast(
+                0,
+            )
+            val offset = (call.request.queryParameters["offset"]?.toIntOrNull() ?: 0).coerceAtLeast(
+                0,
+            )
+
+            val filter = when (statusParam.lowercase()) {
+                "pending" -> StatusFilter.PENDING
+                "needs_attention" -> StatusFilter.NEEDS_ATTENTION
+                "approved" -> StatusFilter.APPROVED
+                "dismissed" -> StatusFilter.DISMISSED
+                "all" -> StatusFilter.ALL
+                else -> StatusFilter.UNREVIEWED
+            }
+
+            val (totalCount, candidates) = store.list(filter, limit = limit, offset = offset)
+            val activeForMatching = store.listActiveForMatching()
+            val windowDays = effectiveConfig?.fuzzyDuplicateWindowDays ?: 3
+            val matcherConfigs = effectiveConfig?.accountMatchers ?: emptyList()
+
+            val dtos = candidates.map { candidate ->
+                val duplicates = if (candidate.amountCents != null && candidate.postDate != null) {
+                    val txs = reader.fetchFuzzyDuplicates(
+                        candidate.postDate,
+                        candidate.amountCents,
+                        windowDays,
+                    )
+                    detector.findLedgerDuplicates(candidate, txs, windowDays)
+                } else {
+                    emptyList()
+                }
+                val related = detector.findRelatedCandidates(
+                    candidate,
+                    activeForMatching,
+                    windowDays,
+                    matcherConfigs,
+                )
+                candidate.toSummaryDto(
+                    matchedAccountName = resolveAccountName(
+                        candidate.matchedAccountGuid,
+                        matcherConfigs,
+                        reader,
+                    ),
+                    duplicateMatches = duplicates,
+                    relatedCandidates = related,
+                )
+            }
+
+            call.respond(InboxCandidatesResponse(totalCount = totalCount, items = dtos))
+        }
+
+        get("/api/inbox/{id}") {
+            val store = effectiveStore ?: throw NotFoundException("Inbox database not configured")
+            val id = call.parameters["id"]?.toLongOrNull() ?: throw NotFoundException("Candidate ID required")
+            val candidate = store.getById(id) ?: throw NotFoundException("Candidate $id not found")
+
+            val activeForMatching = store.listActiveForMatching()
+            val windowDays = effectiveConfig?.fuzzyDuplicateWindowDays ?: 3
+            val matcherConfigs = effectiveConfig?.accountMatchers ?: emptyList()
+
+            val duplicates = if (candidate.amountCents != null && candidate.postDate != null) {
+                val txs = reader.fetchFuzzyDuplicates(
+                    candidate.postDate,
+                    candidate.amountCents,
+                    windowDays,
+                )
+                detector.findLedgerDuplicates(candidate, txs, windowDays)
+            } else {
+                emptyList()
+            }
+            val related = detector.findRelatedCandidates(
+                candidate,
+                activeForMatching,
+                windowDays,
+                matcherConfigs,
+            )
+
+            val detailDto = candidate.toDetailDto(
+                matchedAccountName = resolveAccountName(
+                    candidate.matchedAccountGuid,
+                    matcherConfigs,
+                    reader,
+                ),
+                duplicateMatches = duplicates,
+                relatedCandidates = related,
+            )
+
+            call.respond(detailDto)
+        }
+
+        post("/api/inbox/sync") {
+            val service = intakeService
+            val cfg = effectiveConfig
+            if (cfg?.enabled != true || service == null) {
+                throw IntakeDisabledException("Email intake is disabled in configuration")
+            }
+            val res = service.syncOnce(IntakeTrigger.MANUAL)
+            call.respond(
+                InboxSyncResultDto(
+                    fetched = res.fetched,
+                    inserted = res.inserted,
+                    duplicatesSkipped = res.duplicatesSkipped,
+                    parseFailed = res.parseFailed,
+                    deletedFromRelay = res.deletedFromRelay,
+                    errorMessage = res.errorMessage,
+                ),
+            )
+        }
+
+        post("/api/inbox/{id}/approve") {
+            val store = effectiveStore ?: throw NotFoundException("Inbox database not configured")
+            val id = call.parameters["id"]?.toLongOrNull() ?: throw NotFoundException("Candidate ID required")
+            val req = call.receive<InboxApproveRequest>()
+
+            val existing = store.getById(id) ?: throw NotFoundException("Candidate $id not found")
+            val txGuidToUse = if (!req.transaction.guid.isNullOrBlank()) {
+                req.transaction.guid
+            } else if (!existing.pendingLedgerTxGuid.isNullOrBlank()) {
+                existing.pendingLedgerTxGuid
+            } else {
+                TransactionDraft.generateGuid()
+            }
+
+            val (approvingCandidate, priorStatus) = store.beginApprovingWithPriorStatus(
+                id,
+                txGuidToUse,
+            )
+            val finalGuid = approvingCandidate.pendingLedgerTxGuid ?: txGuidToUse
+
+            val defaultCurrencyGuid = try {
+                reader.resolveCurrencyGuid("USD")
+            } catch (_: Exception) {
+                ""
+            }
+            val currGuid = if (req.transaction.currencyGuid.isNullOrBlank()) {
+                defaultCurrencyGuid
+            } else {
+                req.transaction.currencyGuid
+            }
+
+            val splits = req.transaction.splits.map { splitDto ->
+                val sGuid = if (splitDto.guid.isNullOrBlank()) {
+                    SplitDraft.generateGuid()
+                } else {
+                    splitDto.guid
+                }
+                val valNum = splitDto.valueNum
+                val qtyNum = splitDto.quantityNum ?: valNum
+                SplitDraft(
+                    guid = sGuid,
+                    accountGuid = splitDto.accountGuid,
+                    memo = splitDto.memo,
+                    action = splitDto.action,
+                    reconcileState = splitDto.reconcileState.ifBlank { "n" },
+                    valueNum = valNum,
+                    valueDenom = splitDto.valueDenom,
+                    quantityNum = qtyNum,
+                    quantityDenom = splitDto.quantityDenom,
+                )
+            }
+
+            val draft = TransactionDraft(
+                guid = finalGuid,
+                currencyGuid = currGuid,
+                num = req.transaction.num,
+                postDate = req.transaction.postDate,
+                enterDate = req.transaction.enterDate,
+                description = req.transaction.description,
+                splits = splits,
+            )
+
+            try {
+                writer.commitTransaction(draft, reader)
+            } catch (e: DuplicateGuidConflictException) {
+                // Already committed from prior attempt
+            } catch (e: InvalidTransactionException) {
+                store.revertApproving(id, priorStatus, clearPendingGuid = true)
+                throw e
+            } catch (e: NotFoundException) {
+                store.revertApproving(id, priorStatus, clearPendingGuid = true)
+                throw e
+            } catch (e: InvalidAccountException) {
+                store.revertApproving(id, priorStatus, clearPendingGuid = true)
+                throw e
+            } catch (e: IllegalArgumentException) {
+                store.revertApproving(id, priorStatus, clearPendingGuid = true)
+                throw e
+            } catch (e: DatabaseLockedException) {
+                store.revertApproving(id, priorStatus, clearPendingGuid = false)
+                throw e
+            } catch (e: Throwable) {
+                store.revertApproving(id, priorStatus, clearPendingGuid = false)
+                throw e
+            }
+
+            val now = Instant.now().toString()
+            val actuallyDismissed = store.markApproved(id, finalGuid, now, req.dismissCandidateIds)
+
+            val updatedCandidate = store.getById(id)!!
+            val activeForMatching = store.listActiveForMatching()
+            val windowDays = effectiveConfig?.fuzzyDuplicateWindowDays ?: 3
+            val matcherConfigs = effectiveConfig?.accountMatchers ?: emptyList()
+
+            val detailDto = updatedCandidate.toDetailDto(
+                matchedAccountName = resolveAccountName(
+                    updatedCandidate.matchedAccountGuid,
+                    matcherConfigs,
+                    reader,
+                ),
+                duplicateMatches = emptyList(),
+                relatedCandidates = detector.findRelatedCandidates(
+                    updatedCandidate,
+                    activeForMatching,
+                    windowDays,
+                    matcherConfigs,
+                ),
+            )
+
+            call.respond(
+                InboxApproveResponse(
+                    candidate = detailDto,
+                    ledgerTxGuid = finalGuid,
+                    dismissedCandidateIds = actuallyDismissed,
+                ),
+            )
+        }
+
+        post("/api/inbox/{id}/dismiss") {
+            val store = effectiveStore ?: throw NotFoundException("Inbox store not configured")
+            val id = call.parameters["id"]?.toLongOrNull() ?: throw NotFoundException("Candidate ID required")
+            val req = try {
+                call.receiveNullable<InboxDismissRequest>()
+            } catch (_: Exception) {
+                null
+            }
+            val reasonStr = req?.reason ?: "manual"
+            val dismissReason = DismissReason.fromValue(reasonStr) ?: DismissReason.MANUAL
+
+            store.markDismissed(id, dismissReason)
+
+            val updatedCandidate = store.getById(id)!!
+            val activeForMatching = store.listActiveForMatching()
+            val windowDays = effectiveConfig?.fuzzyDuplicateWindowDays ?: 3
+            val matcherConfigs = effectiveConfig?.accountMatchers ?: emptyList()
+
+            val detailDto = updatedCandidate.toDetailDto(
+                matchedAccountName = resolveAccountName(
+                    updatedCandidate.matchedAccountGuid,
+                    matcherConfigs,
+                    reader,
+                ),
+                duplicateMatches = emptyList(),
+                relatedCandidates = detector.findRelatedCandidates(
+                    updatedCandidate,
+                    activeForMatching,
+                    windowDays,
+                    matcherConfigs,
+                ),
+            )
+
+            call.respond(detailDto)
+        }
+
+        post("/api/inbox/{id}/reparse") {
+            val store = effectiveStore ?: throw NotFoundException("Inbox store not configured")
+            val id = call.parameters["id"]?.toLongOrNull() ?: throw NotFoundException("Candidate ID required")
+
+            val updatedCandidate = if (intakeService != null) {
+                intakeService.reparseCandidate(id)
+            } else {
+                val candidate = store.getById(id) ?: throw NotFoundException("Candidate $id not found")
+                if (candidate.status != CandidateStatus.PENDING && candidate.status != CandidateStatus.NEEDS_ATTENTION) {
+                    throw InvalidCandidateStateException(
+                        "Cannot re-parse candidate $id in status ${candidate.status.value}",
+                    )
+                }
+                val localPipeline =
+                    EmailParserPipeline(matchers = effectiveConfig?.accountMatchers ?: emptyList())
+                val outcome = localPipeline.process(
+                    candidate.toRawEmail(),
+                    reader.loadHistoryIndex(),
+                )
+                store.updateParsedFields(id, outcome)
+                store.getById(id)!!
+            }
+
+            val activeForMatching = store.listActiveForMatching()
+            val windowDays = effectiveConfig?.fuzzyDuplicateWindowDays ?: 3
+            val matcherConfigs = effectiveConfig?.accountMatchers ?: emptyList()
+
+            val duplicates = if (updatedCandidate.amountCents != null && updatedCandidate.postDate != null) {
+                val txs = reader.fetchFuzzyDuplicates(
+                    updatedCandidate.postDate,
+                    updatedCandidate.amountCents,
+                    windowDays,
+                )
+                detector.findLedgerDuplicates(updatedCandidate, txs, windowDays)
+            } else {
+                emptyList()
+            }
+            val related = detector.findRelatedCandidates(
+                updatedCandidate,
+                activeForMatching,
+                windowDays,
+                matcherConfigs,
+            )
+
+            val detailDto = updatedCandidate.toDetailDto(
+                matchedAccountName = resolveAccountName(
+                    updatedCandidate.matchedAccountGuid,
+                    matcherConfigs,
+                    reader,
+                ),
+                duplicateMatches = duplicates,
+                relatedCandidates = related,
+            )
+
+            call.respond(detailDto)
         }
     }
 }
