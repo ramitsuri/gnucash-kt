@@ -2,6 +2,8 @@
 
 package com.ramitsuri.gnucashreports.api
 
+import com.ramitsuri.gnucashreports.intake.IntakeDisabledException
+import com.ramitsuri.gnucashreports.intake.InvalidCandidateStateException
 import com.ramitsuri.gnucashreports.ledger.AccountNotEmptyException
 import com.ramitsuri.gnucashreports.ledger.CycleDetectedException
 import com.ramitsuri.gnucashreports.ledger.DatabaseLockedException
@@ -44,6 +46,24 @@ fun StatusPagesConfig.configureApiStatusPages() {
         call.respond(
             HttpStatusCode.NotFound,
             ErrorResponse(error = "NOT_FOUND", message = cause.message ?: "Not found"),
+        )
+    }
+    exception<IntakeDisabledException> { call, cause ->
+        call.respond(
+            HttpStatusCode.Conflict,
+            ErrorResponse(
+                error = "INTAKE_DISABLED",
+                message = cause.message ?: "Email intake is disabled",
+            ),
+        )
+    }
+    exception<InvalidCandidateStateException> { call, cause ->
+        call.respond(
+            HttpStatusCode.Conflict,
+            ErrorResponse(
+                error = "INVALID_CANDIDATE_STATE",
+                message = cause.message ?: "Invalid candidate state",
+            ),
         )
     }
     exception<DatabaseLockedException> { call, cause ->
