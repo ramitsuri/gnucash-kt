@@ -49,6 +49,9 @@ bin/
 /local.properties
 
 /input/config.json
+/input/email_intake.json
+/input/firebase-server-key.json
+/input/*.sqlite*
 /input/*.gnucash
 /output/*
 /scripts/deploy.env

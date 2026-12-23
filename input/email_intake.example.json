@@ -1,0 +1,24 @@
+{
+  "enabled": true,
+  "inbox_db_path": "input/staging_inbox.sqlite",
+  "poll_interval_seconds": 900,
+  "fuzzy_duplicate_window_days": 3,
+  "firebase": {
+    "project_id": "my-dev-firebase-project",
+    "database_id": "(default)",
+    "collection": "incoming_emails",
+    "service_account_key_path": "input/firebase-server-key.json"
+  },
+  "account_matchers": [
+    {
+      "id": "chase-sapphire",
+      "ledger_account_guid": "12345678901234567890123456789012",
+      "display_name": "Chase Sapphire",
+      "kind": "credit_card",
+      "sender_contains": ["chase.com"],
+      "subject_contains": [],
+      "body_contains": ["Sapphire", "ending in 1234"],
+      "last4": "1234"
+    }
+  ]
+}
