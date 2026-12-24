@@ -155,4 +155,26 @@ class ReportRegeneratorTest {
         assertTrue(regenerator.isDirty())
         assertEquals(MonthYear(month = Month.JANUARY, year = 2026), regenerator.getDirtyFrom())
     }
+
+    @Test
+    fun testDefaultDebounceIs30Seconds() = runTest {
+        var callCount = 0
+
+        val regenerator = ReportRegenerator(
+            config = dummyConfig,
+            scope = this,
+            clock = Clock.System,
+            onGenerate = { _, _, _ ->
+                callCount++
+            },
+        )
+
+        regenerator.markDirty(MonthYear(month = Month.DECEMBER, year = 2026))
+        advanceTimeBy(29_000)
+        assertEquals(0, callCount)
+
+        advanceTimeBy(1_500)
+        assertEquals(1, callCount)
+        assertFalse(regenerator.isDirty())
+    }
 }

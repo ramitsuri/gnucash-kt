@@ -21,7 +21,7 @@ typealias ReportGeneratorFn = (
 class ReportRegenerator(
     private val config: Config,
     private val scope: CoroutineScope,
-    private val debounceMs: Long = 60_000L,
+    private val debounceMs: Long = 30_000L,
     private val clock: Clock = Clock.System,
     private val onGenerate: ReportGeneratorFn = ::generateReports,
 ) {
