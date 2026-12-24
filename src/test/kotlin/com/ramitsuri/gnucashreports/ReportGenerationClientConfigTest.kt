@@ -11,13 +11,11 @@ import com.ramitsuri.gnucashreports.model.Info
 import com.ramitsuri.gnucashreports.model.report.Config
 import com.ramitsuri.gnucashreports.model.report.MonthYear
 import com.ramitsuri.gnucashreports.model.report.ReportsByYear
-import com.ramitsuri.gnucashreports.model.report.TransactionsByMonthYear
 import com.ramitsuri.gnucashreports.utils.CumulativeDeterminer
 import com.ramitsuri.gnucashreports.writer.ClientConfigWriter
 import com.ramitsuri.gnucashreports.writer.CurrentBalancesWriter
 import com.ramitsuri.gnucashreports.writer.InfoWriter
 import com.ramitsuri.gnucashreports.writer.ReportWriter
-import com.ramitsuri.gnucashreports.writer.TransactionsWriter
 import java.io.File
 import java.sql.DriverManager
 import kotlin.test.AfterTest
@@ -116,7 +114,7 @@ class ReportGenerationClientConfigTest {
             Triple("fullRegen", MonthYear(year = 1970, month = Month.JANUARY), false),
         )
 
-        for ((label, outputSince, clearEmptyOverrideMonth) in scenarios) {
+        for ((label, outputSince, _) in scenarios) {
             val events = mutableListOf<String>()
             var writtenClientConfig: ClientConfig? = null
             val determiner = CumulativeDeterminer(
@@ -127,9 +125,6 @@ class ReportGenerationClientConfigTest {
             )
             val noOpReportWriter = object : ReportWriter {
                 override fun write(reportsByYear: ReportsByYear) {}
-            }
-            val noOpTxWriter = object : TransactionsWriter {
-                override fun write(transactionsByMonthYear: TransactionsByMonthYear) {}
             }
             val noOpBalancesWriter = object : CurrentBalancesWriter {
                 override fun write(currentBalances: List<CurrentBalance>) {}
@@ -143,8 +138,6 @@ class ReportGenerationClientConfigTest {
                     MonthYear(year = 1970, month = Month.JANUARY)
                 },
                 outputSince = outputSince,
-                clearEmptyOverrideMonth = clearEmptyOverrideMonth,
-                transactionsWriter = noOpTxWriter,
                 normalReportGenerator = NormalReportGenerator(noOpReportWriter, determiner),
                 netWorthReportGenerator = NetWorthReportGenerator(noOpReportWriter),
                 savingsRateReportGenerator = SavingsRateReportGenerator(noOpReportWriter),

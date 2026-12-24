@@ -9,16 +9,13 @@ import com.ramitsuri.gnucashreports.generator.SavingsRateReportGenerator
 import com.ramitsuri.gnucashreports.model.Account
 import com.ramitsuri.gnucashreports.model.report.Config
 import com.ramitsuri.gnucashreports.model.report.MonthYear
-import com.ramitsuri.gnucashreports.model.report.TransactionsByMonthYear
 import com.ramitsuri.gnucashreports.utils.CumulativeDeterminer
 import com.ramitsuri.gnucashreports.utils.minus
 import com.ramitsuri.gnucashreports.writer.ClientConfigWriter
-import com.ramitsuri.gnucashreports.writer.TransactionsWriter
 import com.ramitsuri.gnucashreports.writer.file.FileClientConfigWriter
 import com.ramitsuri.gnucashreports.writer.file.FileCurrentBalancesWriter
 import com.ramitsuri.gnucashreports.writer.file.FileInfoWriter
 import com.ramitsuri.gnucashreports.writer.file.FileReportWriter
-import com.ramitsuri.gnucashreports.writer.file.FileTransactionsWriter
 import java.io.File
 import java.math.BigDecimal
 import kotlinx.datetime.Clock
@@ -62,7 +59,6 @@ fun generateReports(config: Config, sinceOverride: MonthYear? = null, fullRegen:
         config = config,
         extractSince = extractSince,
         outputSince = outputSince,
-        clearEmptyOverrideMonth = sinceOverride != null && !fullRegen,
         normalReportGenerator = NormalReportGenerator(
             reportWriter = FileReportWriter(
                 basePath = "output/reports",
@@ -81,10 +77,6 @@ fun generateReports(config: Config, sinceOverride: MonthYear? = null, fullRegen:
                 basePath = "output/reports",
                 json = json,
             ),
-        ),
-        transactionsWriter = FileTransactionsWriter(
-            basePath = "output/transactions",
-            json = json,
         ),
         currentBalancesGenerator = CurrentBalancesGenerator(
             writer = FileCurrentBalancesWriter(
@@ -117,8 +109,6 @@ internal fun run(
     config: Config,
     extractSince: MonthYear,
     outputSince: MonthYear,
-    clearEmptyOverrideMonth: Boolean,
-    transactionsWriter: TransactionsWriter,
     normalReportGenerator: NormalReportGenerator,
     netWorthReportGenerator: NetWorthReportGenerator,
     savingsRateReportGenerator: SavingsRateReportGenerator,
@@ -136,7 +126,6 @@ internal fun run(
                 mutableMapOf<String, Map<MonthYear, BigDecimal>>()
             val leafAccountFullNameToWithoutCumulativeTotals =
                 mutableMapOf<String, Map<MonthYear, BigDecimal>>()
-            val writtenTransactionMonths = mutableSetOf<MonthYear>()
             // Process transactions from [extractSince] so cumulative balances stay accurate,
             // while only rewriting outputs for years/months >= [outputSince].
             result.transactions
@@ -181,16 +170,6 @@ internal fun run(
                                 accountTotals[monthYear] = accountTotalForMonth
                                 leafAccountFullNameToWithoutCumulativeTotals[leafAccount.fullName] =
                                     accountTotals
-                            }
-
-                            if (monthYear >= outputSince) {
-                                writtenTransactionMonths.add(monthYear)
-                                TransactionsByMonthYear(
-                                    monthYear = monthYear,
-                                    transactions = transactionsForMonth,
-                                ).let {
-                                    transactionsWriter.write(it)
-                                }
                             }
                         }
                     if (year >= outputSince.year) {
@@ -240,38 +219,6 @@ internal fun run(
                             }
                     }
                 }
-            if (clearEmptyOverrideMonth) {
-                val monthFileName = outputSince.month.ordinal.plus(1).toString().padStart(2, '0')
-                val yearDir = File("output/transactions/${outputSince.year}")
-                val existingMonthFiles = yearDir.listFiles { _, name -> name.endsWith(".json") }
-                    ?: emptyArray()
-                for (file in existingMonthFiles) {
-                    val monthNum = file.nameWithoutExtension.toIntOrNull() ?: continue
-                    if (monthNum in 1..12) {
-                        val monthYear = MonthYear(
-                            month = Month.of(monthNum),
-                            year = outputSince.year,
-                        )
-                        if (monthYear >= outputSince && monthYear !in writtenTransactionMonths) {
-                            transactionsWriter.write(
-                                TransactionsByMonthYear(
-                                    monthYear = monthYear,
-                                    transactions = emptyList(),
-                                ),
-                            )
-                        }
-                    }
-                }
-                val overrideFile = File(yearDir, "$monthFileName.json")
-                if (overrideFile.exists() && outputSince !in writtenTransactionMonths) {
-                    transactionsWriter.write(
-                        TransactionsByMonthYear(
-                            monthYear = outputSince,
-                            transactions = emptyList(),
-                        ),
-                    )
-                }
-            }
             currentBalancesGenerator.generate(
                 txGroupConfig = config.txGroupConfig,
                 transactions = result.transactions,
