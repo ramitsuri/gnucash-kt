@@ -207,6 +207,180 @@ class LedgerReader(val dbPath: String) {
         val runningBalance: Long,
     )
 
+    private data class CanonicalTxHead(
+        val guid: String,
+        val postDate: String,
+        val enterDate: String,
+        val num: String,
+        val description: String,
+    )
+
+    private fun fetchSplitsForTransactions(
+        conn: Connection,
+        txGuids: Collection<String>,
+        accountsMap: Map<String, LedgerAccount>,
+    ): List<LedgerSplit> {
+        if (txGuids.isEmpty()) return emptyList()
+        val splitRecords = ArrayList<LedgerSplit>()
+        for (chunk in txGuids.chunked(500)) {
+            val placeholders = chunk.joinToString(", ") { "?" }
+            val splitsSql = """
+                SELECT guid, tx_guid, account_guid, memo, action, reconcile_state, 
+                       value_num, value_denom, quantity_num, quantity_denom
+                FROM splits
+                WHERE tx_guid IN ($placeholders);
+            """.trimIndent()
+            conn.prepareStatement(splitsSql).use { stmt ->
+                chunk.forEachIndexed { idx, guid ->
+                    stmt.setString(idx + 1, guid)
+                }
+                stmt.executeQuery().use { rs ->
+                    while (rs.next()) {
+                        val sGuid = rs.getString("guid") ?: ""
+                        val sTxGuid = rs.getString("tx_guid") ?: ""
+                        val sAcctGuid = rs.getString("account_guid") ?: ""
+                        val sMemo = rs.getString("memo") ?: ""
+                        val sAction = rs.getString("action") ?: ""
+                        val sRecState = rs.getString("reconcile_state") ?: "n"
+                        val sValNum = rs.getLong("value_num")
+                        val sValDenom = rs.getLong("value_denom").let { if (it > 0) it else 100L }
+                        val sQtyNumVal = rs.getLong("quantity_num")
+                        val sQtyNum = if (rs.wasNull()) sValNum else sQtyNumVal
+                        val sQtyDenom = rs.getLong("quantity_denom").let { if (it > 0) it else 100L }
+
+                        val matchedAcct = accountsMap[sAcctGuid]
+                        val acctName = matchedAcct?.name ?: ""
+                        val acctPath = matchedAcct?.fullPath ?: acctName
+
+                        splitRecords.add(
+                            LedgerSplit(
+                                guid = sGuid,
+                                txGuid = sTxGuid,
+                                accountGuid = sAcctGuid,
+                                accountName = acctName,
+                                accountFullPath = acctPath,
+                                memo = sMemo,
+                                action = sAction,
+                                reconcileState = sRecState,
+                                valueNum = sValNum,
+                                valueDenom = sValDenom,
+                                quantityNum = sQtyNum,
+                                quantityDenom = sQtyDenom,
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+        return splitRecords
+    }
+
+    fun fetchAllCanonicalTransactions(accountsByGuid: Map<String, LedgerAccount>? = null): List<CanonicalTransaction> =
+        withConnection { conn ->
+            val accountsMap = accountsByGuid ?: fetchAccountsInternal(conn).associateBy { it.guid }
+
+            val normalizedPostDate = "REPLACE(REPLACE(REPLACE(post_date, '-', ''), ' ', ''), ':', '')"
+            val normalizedEnterDate = "REPLACE(REPLACE(REPLACE(enter_date, '-', ''), ' ', ''), ':', '')"
+            val querySql = """
+                SELECT guid, post_date, enter_date, num, description
+                FROM transactions
+                ORDER BY $normalizedPostDate DESC, $normalizedEnterDate DESC, guid DESC;
+            """.trimIndent()
+
+            val txList = ArrayList<CanonicalTxHead>()
+            conn.prepareStatement(querySql).use { stmt ->
+                stmt.executeQuery().use { rs ->
+                    while (rs.next()) {
+                        txList.add(
+                            CanonicalTxHead(
+                                guid = rs.getString("guid") ?: "",
+                                postDate = rs.getString("post_date") ?: "",
+                                enterDate = rs.getString("enter_date") ?: "",
+                                num = rs.getString("num") ?: "",
+                                description = rs.getString("description") ?: "",
+                            ),
+                        )
+                    }
+                }
+            }
+
+            if (txList.isEmpty()) return@withConnection emptyList()
+
+            val allSplits = fetchSplitsForTransactions(conn, txList.map { it.guid }, accountsMap)
+            val splitsByTx = allSplits.groupBy { it.txGuid }
+
+            txList.map { tx ->
+                CanonicalTransaction(
+                    guid = tx.guid,
+                    postDate = tx.postDate,
+                    enterDate = tx.enterDate,
+                    num = tx.num,
+                    description = tx.description,
+                    splits = splitsByTx[tx.guid] ?: emptyList(),
+                )
+            }
+        }
+
+    fun fetchCanonicalTransactionsByGuids(
+        guids: Collection<String>,
+        accountsByGuid: Map<String, LedgerAccount>? = null,
+    ): List<CanonicalTransaction> = withConnection { conn ->
+        if (guids.isEmpty()) return@withConnection emptyList()
+
+        val accountsMap = accountsByGuid ?: fetchAccountsInternal(conn).associateBy { it.guid }
+
+        val txList = ArrayList<CanonicalTxHead>()
+        for (chunk in guids.chunked(500)) {
+            val placeholders = chunk.joinToString(", ") { "?" }
+            val querySql = """
+                SELECT guid, post_date, enter_date, num, description
+                FROM transactions
+                WHERE guid IN ($placeholders);
+            """.trimIndent()
+
+            conn.prepareStatement(querySql).use { stmt ->
+                chunk.forEachIndexed { idx, guid ->
+                    stmt.setString(idx + 1, guid)
+                }
+                stmt.executeQuery().use { rs ->
+                    while (rs.next()) {
+                        txList.add(
+                            CanonicalTxHead(
+                                guid = rs.getString("guid") ?: "",
+                                postDate = rs.getString("post_date") ?: "",
+                                enterDate = rs.getString("enter_date") ?: "",
+                                num = rs.getString("num") ?: "",
+                                description = rs.getString("description") ?: "",
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+
+        if (txList.isEmpty()) return@withConnection emptyList()
+
+        val sortedTxList = txList.sortedWith(
+            compareByDescending<CanonicalTxHead> { it.postDate.replace("-", "").replace(" ", "").replace(":", "") }
+                .thenByDescending { it.enterDate.replace("-", "").replace(" ", "").replace(":", "") }
+                .thenByDescending { it.guid },
+        )
+
+        val allSplits = fetchSplitsForTransactions(conn, sortedTxList.map { it.guid }, accountsMap)
+        val splitsByTx = allSplits.groupBy { it.txGuid }
+
+        sortedTxList.map { tx ->
+            CanonicalTransaction(
+                guid = tx.guid,
+                postDate = tx.postDate,
+                enterDate = tx.enterDate,
+                num = tx.num,
+                description = tx.description,
+                splits = splitsByTx[tx.guid] ?: emptyList(),
+            )
+        }
+    }
+
     fun fetchAccountHistory(
         accountGuid: String,
         limit: Int = 250,
@@ -312,56 +486,7 @@ class LedgerReader(val dbPath: String) {
         if (txRows.isEmpty()) return@withConnection emptyList()
 
         val txGuids = txRows.map { it.txGuid }
-        val placeholders = txGuids.joinToString(", ") { "?" }
-        val splitsSql = """
-            SELECT guid, tx_guid, account_guid, memo, action, reconcile_state, 
-                   value_num, value_denom, quantity_num, quantity_denom
-            FROM splits
-            WHERE tx_guid IN ($placeholders);
-        """.trimIndent()
-
-        val splitRecords = ArrayList<LedgerSplit>()
-        conn.prepareStatement(splitsSql).use { stmt ->
-            txGuids.forEachIndexed { idx, guid ->
-                stmt.setString(idx + 1, guid)
-            }
-            stmt.executeQuery().use { rs ->
-                while (rs.next()) {
-                    val sGuid = rs.getString("guid") ?: ""
-                    val sTxGuid = rs.getString("tx_guid") ?: ""
-                    val sAcctGuid = rs.getString("account_guid") ?: ""
-                    val sMemo = rs.getString("memo") ?: ""
-                    val sAction = rs.getString("action") ?: ""
-                    val sRecState = rs.getString("reconcile_state") ?: "n"
-                    val sValNum = rs.getLong("value_num")
-                    val sValDenom = rs.getLong("value_denom").let { if (it > 0) it else 100L }
-                    val sQtyNumVal = rs.getLong("quantity_num")
-                    val sQtyNum = if (rs.wasNull()) sValNum else sQtyNumVal
-                    val sQtyDenom = rs.getLong("quantity_denom").let { if (it > 0) it else 100L }
-
-                    val matchedAcct = accountsMap[sAcctGuid]
-                    val acctName = matchedAcct?.name ?: ""
-                    val acctPath = matchedAcct?.fullPath ?: acctName
-
-                    splitRecords.add(
-                        LedgerSplit(
-                            guid = sGuid,
-                            txGuid = sTxGuid,
-                            accountGuid = sAcctGuid,
-                            accountName = acctName,
-                            accountFullPath = acctPath,
-                            memo = sMemo,
-                            action = sAction,
-                            reconcileState = sRecState,
-                            valueNum = sValNum,
-                            valueDenom = sValDenom,
-                            quantityNum = sQtyNum,
-                            quantityDenom = sQtyDenom,
-                        ),
-                    )
-                }
-            }
-        }
+        val splitRecords = fetchSplitsForTransactions(conn, txGuids, accountsMap)
 
         val splitsByTx = splitRecords.groupBy { it.txGuid }
 
@@ -544,7 +669,6 @@ class LedgerReader(val dbPath: String) {
         val accountsMap = fetchAccountsInternal(conn).associateBy { it.guid }
 
         val txRows = ArrayList<TxRow>()
-        val splitRecords = ArrayList<LedgerSplit>()
         for (chunk in txGuids.chunked(500)) {
             val placeholders = chunk.joinToString(", ") { "?" }
             val querySql = """
@@ -583,60 +707,11 @@ class LedgerReader(val dbPath: String) {
                     }
                 }
             }
-
-            val splitsSql = """
-                SELECT guid, tx_guid, account_guid, memo, action, reconcile_state, 
-                       value_num, value_denom, quantity_num, quantity_denom
-                FROM splits
-                WHERE tx_guid IN ($placeholders);
-            """.trimIndent()
-
-            conn.prepareStatement(splitsSql).use { stmt ->
-                chunk.forEachIndexed { idx, guid ->
-                    stmt.setString(idx + 1, guid)
-                }
-                stmt.executeQuery().use { rs ->
-                    while (rs.next()) {
-                        val sGuid = rs.getString("guid") ?: ""
-                        val sTxGuid = rs.getString("tx_guid") ?: ""
-                        val sAcctGuid = rs.getString("account_guid") ?: ""
-                        val sMemo = rs.getString("memo") ?: ""
-                        val sAction = rs.getString("action") ?: ""
-                        val sRecState = rs.getString("reconcile_state") ?: "n"
-                        val sValNum = rs.getLong("value_num")
-                        val sValDenom = rs.getLong("value_denom").let { if (it > 0) it else 100L }
-                        val sQtyNumVal = rs.getLong("quantity_num")
-                        val sQtyNum = if (rs.wasNull()) sValNum else sQtyNumVal
-                        val sQtyDenom = rs.getLong(
-                            "quantity_denom",
-                        ).let { if (it > 0) it else 100L }
-
-                        val matchedAcct = accountsMap[sAcctGuid]
-                        val acctName = matchedAcct?.name ?: ""
-                        val acctPath = matchedAcct?.fullPath ?: acctName
-
-                        splitRecords.add(
-                            LedgerSplit(
-                                guid = sGuid,
-                                txGuid = sTxGuid,
-                                accountGuid = sAcctGuid,
-                                accountName = acctName,
-                                accountFullPath = acctPath,
-                                memo = sMemo,
-                                action = sAction,
-                                reconcileState = sRecState,
-                                valueNum = sValNum,
-                                valueDenom = sValDenom,
-                                quantityNum = sQtyNum,
-                                quantityDenom = sQtyDenom,
-                            ),
-                        )
-                    }
-                }
-            }
         }
 
         if (txRows.isEmpty()) return@withConnection emptyList()
+
+        val splitRecords = fetchSplitsForTransactions(conn, txGuids, accountsMap)
 
         val splitsByTx = splitRecords.groupBy { it.txGuid }
 

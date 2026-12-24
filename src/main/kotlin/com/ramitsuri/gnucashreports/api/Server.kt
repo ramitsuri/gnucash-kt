@@ -29,6 +29,7 @@ import com.ramitsuri.gnucashreports.ledger.InvalidTransactionException
 import com.ramitsuri.gnucashreports.ledger.LedgerReader
 import com.ramitsuri.gnucashreports.ledger.LedgerWriter
 import com.ramitsuri.gnucashreports.ledger.NotFoundException
+import com.ramitsuri.gnucashreports.ledger.TransactionSyncStore
 import com.ramitsuri.gnucashreports.ledger.SplitDraft
 import com.ramitsuri.gnucashreports.ledger.TransactionDraft
 import com.ramitsuri.gnucashreports.model.report.Config
@@ -95,6 +96,11 @@ fun startServer(
     val intakeConfigPath = System.getenv("EMAIL_INTAKE_CONFIG_PATH") ?: "input/email_intake.json"
     val intakeConfig = EmailIntakeConfigLoader.load(intakeConfigPath)
     val intakeStore = StagingInboxStore(intakeConfig.inboxDbPath)
+    val syncStore = TransactionSyncStore(intakeConfig.inboxDbPath)
+
+    writer.onTransactionsChanged = { upsertedGuids, deletedGuids ->
+        syncStore.recordChanges(upsertedGuids, deletedGuids)
+    }
 
     val intakeService = if (intakeConfig.enabled) {
         val tokenProvider =
@@ -136,6 +142,7 @@ fun startServer(
             intakeService = intakeService,
             intakeStore = intakeStore,
             intakeConfig = intakeConfig,
+            syncStore = syncStore,
         )
     }.start(wait = true)
 }
@@ -148,6 +155,7 @@ fun Application.apiModule(
     intakeService: EmailIntakeService? = null,
     intakeStore: StagingInboxStore? = null,
     intakeConfig: EmailIntakeConfig? = null,
+    syncStore: TransactionSyncStore? = null,
 ) {
     val effectiveStore = intakeStore ?: intakeService?.store
     val effectiveConfig = intakeConfig ?: intakeService?.config
@@ -314,6 +322,66 @@ fun Application.apiModule(
                     items = items,
                 ),
             )
+        }
+
+        get("/api/transactions/changes") {
+            val store = syncStore ?: throw IllegalStateException("TransactionSyncStore is not configured.")
+            val sinceSeqStr = call.request.queryParameters["sinceSeq"]
+            val sinceSeq = if (sinceSeqStr != null) {
+                try {
+                    sinceSeqStr.toLong()
+                } catch (_: Exception) {
+                    throw IllegalArgumentException("Invalid sinceSeq parameter: $sinceSeqStr")
+                }
+            } else {
+                null
+            }
+            val epoch = call.request.queryParameters["epoch"]
+
+            val cursor = store.currentState()
+            val currentEpoch = cursor.epoch
+            val latestSeq = cursor.latestSeq
+
+            val fullSyncRequired = sinceSeq == null ||
+                epoch.isNullOrBlank() ||
+                epoch != currentEpoch ||
+                sinceSeq < 0 ||
+                sinceSeq > latestSeq
+
+            if (fullSyncRequired) {
+                val allTxs = reader.fetchAllCanonicalTransactions()
+                call.respond(
+                    TransactionChangesResponse(
+                        epoch = currentEpoch,
+                        latestSeq = latestSeq,
+                        fullSyncRequired = true,
+                        upserted = allTxs.map { it.toDto() },
+                        deletedGuids = emptyList(),
+                    ),
+                )
+            } else {
+                val (upsertedGuids, rawDeletedGuids) = store.changesSince(sinceSeq, latestSeq)
+                val hydrated = reader.fetchCanonicalTransactionsByGuids(upsertedGuids)
+                val foundGuids = hydrated.map { it.guid }.toSet()
+                val missingGuids = upsertedGuids.filter { it !in foundGuids }
+                val finalDeletedGuids = (rawDeletedGuids + missingGuids).distinct()
+
+                call.respond(
+                    TransactionChangesResponse(
+                        epoch = currentEpoch,
+                        latestSeq = latestSeq,
+                        fullSyncRequired = false,
+                        upserted = hydrated.map { it.toDto() },
+                        deletedGuids = finalDeletedGuids,
+                    ),
+                )
+            }
+        }
+
+        post("/api/transactions/sync/reset") {
+            val store = syncStore ?: throw IllegalStateException("TransactionSyncStore is not configured.")
+            val cursor = store.resetEpoch()
+            call.respond(ResetSyncResponse(epoch = cursor.epoch, latestSeq = cursor.latestSeq))
         }
 
         post("/api/transactions/batch") {

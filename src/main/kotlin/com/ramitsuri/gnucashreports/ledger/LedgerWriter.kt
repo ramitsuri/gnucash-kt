@@ -14,6 +14,7 @@ class LedgerWriter(
     val dbPath: String,
     val backupRetentionDays: Int = 30,
     var onMutation: (MonthYear) -> Unit = {},
+    var onTransactionsChanged: (upsertedGuids: List<String>, deletedGuids: List<String>) -> Unit = { _, _ -> },
     private val writeLock: ReentrantLock = ReentrantLock(),
 ) {
     private val hex32Regex = Regex("^[0-9a-f]{32}$")
@@ -424,8 +425,9 @@ class LedgerWriter(
                 }
             }
 
-            // 6. Invoke onMutation callback after successful commit
+            // 6. Record sync change before onMutation so a report regen error can't skip it
             if (insertedMonthYears.isNotEmpty()) {
+                onTransactionsChanged(draftsToInsert.map { it.guid }, emptyList())
                 val earliestAffected = insertedMonthYears.minOrNull()!!
                 onMutation(earliestAffected)
             }
@@ -478,7 +480,8 @@ class LedgerWriter(
                 }
             }
 
-            // 5. Invoke onMutation callback
+            // 5. Record sync change before onMutation so a report regen error can't skip it
+            onTransactionsChanged(emptyList(), listOf(guid))
             val deletedMonthYear = DateNormalization.parseMonthYear(postDate)
             onMutation(deletedMonthYear)
         }
@@ -623,7 +626,8 @@ class LedgerWriter(
             }
         }
 
-        // 7. Invoke onMutation callback
+        // 7. Record sync change before onMutation so a report regen error can't skip it
+        onTransactionsChanged(listOf(guid), emptyList())
         val deletedMonthYear = DateNormalization.parseMonthYear(oldPostDate)
         val newMonthYear = DateNormalization.parseMonthYear(draft.postDate)
         onMutation(deletedMonthYear)

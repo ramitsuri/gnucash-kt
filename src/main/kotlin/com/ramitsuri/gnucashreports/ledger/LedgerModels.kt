@@ -108,6 +108,15 @@ data class LedgerSplit(
     val quantityDenom: Long = 100,
 )
 
+data class CanonicalTransaction(
+    val guid: String,
+    val postDate: String,
+    val enterDate: String,
+    val num: String = "",
+    val description: String = "",
+    val splits: List<LedgerSplit> = emptyList(),
+)
+
 data class AccountTransactionRecord(
     val txGuid: String,
     val postDate: String,

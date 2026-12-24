@@ -6,6 +6,7 @@ import com.ramitsuri.gnucashreports.intake.RelatedCandidateDto
 import com.ramitsuri.gnucashreports.intake.StoredCandidate
 import com.ramitsuri.gnucashreports.ledger.AccountBalanceSummary
 import com.ramitsuri.gnucashreports.ledger.AccountTransactionRecord
+import com.ramitsuri.gnucashreports.ledger.CanonicalTransaction
 import com.ramitsuri.gnucashreports.ledger.HistoricalDescriptionItem
 import com.ramitsuri.gnucashreports.ledger.HistoryIndex
 import com.ramitsuri.gnucashreports.ledger.LedgerAccount
@@ -205,6 +206,40 @@ fun AccountTransactionRecord.toDto(): AccountTransactionDto = AccountTransaction
 data class AccountTransactionsResponse(
     val totalCount: Int,
     val items: List<AccountTransactionDto>,
+)
+
+@Serializable
+data class CanonicalTransactionDto(
+    val guid: String,
+    val postDate: String,
+    val enterDate: String,
+    val num: String = "",
+    val description: String = "",
+    val splits: List<LedgerSplitDto> = emptyList(),
+)
+
+fun CanonicalTransaction.toDto(): CanonicalTransactionDto = CanonicalTransactionDto(
+    guid = guid,
+    postDate = postDate,
+    enterDate = enterDate,
+    num = num,
+    description = description,
+    splits = splits.map { it.toDto() },
+)
+
+@Serializable
+data class TransactionChangesResponse(
+    val epoch: String,
+    val latestSeq: Long,
+    val fullSyncRequired: Boolean,
+    val upserted: List<CanonicalTransactionDto>,
+    val deletedGuids: List<String>,
+)
+
+@Serializable
+data class ResetSyncResponse(
+    val epoch: String,
+    val latestSeq: Long,
 )
 
 @Serializable
