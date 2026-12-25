@@ -70,7 +70,8 @@ class NormalReportGenerator(
             }.let { reportAccounts ->
                 Report(
                     name = reportConfig.reportName,
-                    withCumulativeBalance = isCumulative(reportConfig.accountType),
+                    withCumulativeBalance = reportConfig.withCumulativeBalance
+                        ?: isCumulative(reportConfig.accountType),
                     accounts = reportAccounts,
                 )
             }.let {
