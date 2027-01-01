@@ -159,4 +159,71 @@ class CurrentBalancesGeneratorTest {
         assertTrue(encoded.contains(""""annual_target": "23500""""))
         assertFalse(encoded.substringBefore("401K Jess").contains("annual_target"))
     }
+
+    @Test
+    fun cumulativeCurrentMonthFallsBackToMostRecentPriorMonth() {
+        var writtenBalances: List<CurrentBalance> = emptyList()
+        val januaryClock = object : Clock {
+            override fun now(): Instant = Instant.parse("2027-01-01T02:25:00Z")
+        }
+        val generator = CurrentBalancesGenerator(
+            writer = object : CurrentBalancesWriter {
+                override fun write(currentBalances: List<CurrentBalance>) {
+                    writtenBalances = currentBalances
+                }
+            },
+            cumulativeDeterminer = cumulativeDeterminer,
+            clock = januaryClock,
+            timeZone = TimeZone.UTC,
+        )
+
+        val nov2026 = MonthYear(month = Month.NOVEMBER, year = 2026)
+        val dec2026 = MonthYear(month = Month.DECEMBER, year = 2026)
+        val feb2027 = MonthYear(month = Month.FEBRUARY, year = 2027)
+
+        generator.generate(
+            txGroupConfig = Config.TxGroupConfig(daysInPastToInclude = 90, txGroups = emptyList()),
+            transactions = emptyList(),
+            accountBalancesConfig = listOf(
+                Config.AccountBalance(
+                    accountNames = listOf("Assets:Current Assets:Checking"),
+                    displayName = "Checking",
+                    groupName = "Cash",
+                    balanceType = Config.AccountBalance.BalanceType.CURRENT_MONTH,
+                ),
+                Config.AccountBalance(
+                    accountNames = listOf("Liabilities:Credit Card:BOA"),
+                    displayName = "BoA",
+                    groupName = "Credit Cards",
+                    balanceType = Config.AccountBalance.BalanceType.CURRENT_MONTH,
+                ),
+                Config.AccountBalance(
+                    accountNames = listOf("Expenses:Groceries"),
+                    displayName = "Groceries",
+                    groupName = "Expenses",
+                    balanceType = Config.AccountBalance.BalanceType.CURRENT_MONTH,
+                ),
+            ),
+            leafAccountFullNameToCumulativeTotalsMap = mapOf(
+                "Assets:Current Assets:Checking" to mapOf(
+                    nov2026 to BigDecimal("4000.00"),
+                    dec2026 to BigDecimal("5420.15"),
+                    feb2027 to BigDecimal("9999.99"),
+                ),
+                "Liabilities:Credit Card:BOA" to mapOf(
+                    nov2026 to BigDecimal("-850.00"),
+                ),
+            ),
+            leafAccountFullNameToWithoutCumulativeTotalsMap = mapOf(
+                "Expenses:Groceries" to mapOf(
+                    dec2026 to BigDecimal("600.00"),
+                ),
+            ),
+        )
+
+        val byName = writtenBalances.associateBy { it.name }
+        assertEquals(BigDecimal("5420.15"), byName.getValue("Checking").balance)
+        assertEquals(BigDecimal("850.00"), byName.getValue("BoA").balance)
+        assertEquals(BigDecimal.ZERO, byName.getValue("Groceries").balance)
+    }
 }

@@ -107,7 +107,8 @@ class CurrentBalancesGenerator(
                     .map { accountName ->
                         when (accountBalanceConfig.balanceType) {
                             Config.AccountBalance.BalanceType.CURRENT_MONTH -> {
-                                if (isCumulative(accountBalanceConfig.accountNames)) {
+                                val useCumulative = isCumulative(accountBalanceConfig.accountNames)
+                                if (useCumulative) {
                                     leafAccountFullNameToCumulativeTotalsMap
                                 } else {
                                     leafAccountFullNameToWithoutCumulativeTotalsMap
@@ -115,8 +116,18 @@ class CurrentBalancesGenerator(
                                     // Find relevant leaf accounts
                                     accountName.isParentOfOrSelf(leafAccountFullName)
                                 }.map { (_, totals) ->
-                                    // Get relevant leaf account's current MonthYear total
-                                    totals[currentMonthYear] ?: BigDecimal.ZERO
+                                    if (useCumulative) {
+                                        // Fall back to the latest prior month if the current month
+                                        // has no tx yet, otherwise balances drop to 0 at month
+                                        // rollover
+                                        totals[currentMonthYear]
+                                            ?: totals.filterKeys { it <= currentMonthYear }
+                                                .maxByOrNull { it.key }
+                                                ?.value
+                                            ?: BigDecimal.ZERO
+                                    } else {
+                                        totals[currentMonthYear] ?: BigDecimal.ZERO
+                                    }
                                 }
                             }
 
